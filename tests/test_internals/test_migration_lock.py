@@ -1,28 +1,35 @@
 import asyncio
+import contextlib
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import insert, select
+from sqlalchemy import insert, make_url, select
 
 from esmigrate.exceptions import InvalidDBConnectionError, MigrationLockedError
 from esmigrate.internals import DBManager
 from esmigrate.internals.migration_lock import (
+    LOCK_LEASE_S,
     LOCK_TABLE,
     acquire_mysql_lock,
     acquire_postgresql_lock,
+    is_stale,
     mysql_lock_name,
     poll,
     postgresql_lock_key,
     process_exists,
     release_mysql_lock,
     release_postgresql_lock,
+    renew_sqlite_lock,
 )
+
+EXPIRED = timedelta(seconds=LOCK_LEASE_S + 5)
+FRESH = timedelta(seconds=LOCK_LEASE_S - 60)
 
 
 def scalar_result(value):
@@ -48,13 +55,13 @@ async def lock_rows(db):
         return (await conn.execute(select(LOCK_TABLE))).mappings().all()
 
 
-async def insert_lock_row(db, host, pid, namespace="default"):
+async def insert_lock_row(db, host, pid, namespace="default", age=timedelta(0)):
     async with db.lock(timeout=0):
         pass
     async with db._engine.begin() as conn:
         await conn.execute(
             insert(LOCK_TABLE).values(
-                namespace=namespace, owner_host=host, owner_pid=pid, acquired_at=datetime.now(UTC)
+                namespace=namespace, owner_host=host, owner_pid=pid, acquired_at=datetime.now(UTC) - age
             )
         )
 
@@ -93,6 +100,33 @@ def test_process_exists_never_signals_on_windows(mocker, monkeypatch):
     monkeypatch.setattr("esmigrate.internals.migration_lock.os.name", "nt")
     assert process_exists(12345)
     kill.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("host", "alive", "age", "stale"),
+    [
+        ("local", True, FRESH, False),
+        ("local", False, FRESH, True),
+        ("local", True, EXPIRED, True),
+        ("other-host", False, FRESH, False),
+        ("other-host", False, EXPIRED, True),
+    ],
+)
+def test_is_stale_for_expired_or_dead_holders(mocker, host, alive, age, stale):
+    """Test fails if a holder is not stale exactly when its lease expired or its local process is dead"""
+    mocker.patch("esmigrate.internals.migration_lock.process_exists", return_value=alive)
+    host = socket.gethostname() if host == "local" else host
+    assert is_stale(host, 4242, datetime.now(UTC) - age) is stale
+
+
+@pytest.mark.parametrize(("age", "stale"), [(FRESH, False), (EXPIRED, True)])
+def test_is_stale_uses_the_lease_on_windows(monkeypatch, age, stale):
+    """Test fails if a dead holder on Windows is not released by the lease alone"""
+    pid = dead_pid()
+    with monkeypatch.context() as patch:
+        patch.setattr("esmigrate.internals.migration_lock.os.name", "nt")
+        result = is_stale(socket.gethostname(), pid, datetime.now(UTC) - age)
+    assert result is stale
 
 
 async def test_poll_retries_until_success_or_timeout(mocker):
@@ -153,8 +187,9 @@ async def test_sqlite_lock_is_held_and_released(db_url):
 
 async def test_sqlite_lock_fails_immediately_when_held(db_url):
     """Test fails if a second holder is not rejected with the holder's host, pid and time"""
+    message = rf"held by {socket.gethostname()} pid {os.getpid()}, last renewed at 20\d\d-\d\d-\d\dT[\d:]+Z$"
     async with DBManager.connect(db_url) as first, DBManager.connect(db_url) as second, first.lock():
-        with pytest.raises(MigrationLockedError, match=rf"held by {socket.gethostname()} pid {os.getpid()} since 20"):
+        with pytest.raises(MigrationLockedError, match=message):
             async with second.lock(timeout=0):
                 pass
 
@@ -198,20 +233,77 @@ async def test_sqlite_lock_takes_over_stale_lock_on_same_host(db_url):
 
 @pytest.mark.parametrize("owner", ["other-host", "same-host-live"])
 async def test_sqlite_lock_respects_live_or_remote_holders(db_url, owner):
-    """Test fails if a lock held by another host or a live local process is taken over"""
+    """Test fails if a lock renewed within the lease by another host or a live local process is taken over"""
     host, pid = ("other-host", dead_pid()) if owner == "other-host" else (socket.gethostname(), 1)
     async with DBManager.connect(db_url) as db:
-        await insert_lock_row(db, host, pid)
+        await insert_lock_row(db, host, pid, age=FRESH)
         with pytest.raises(MigrationLockedError, match=f"held by {host} pid {pid}"):
             async with db.lock(timeout=0):
                 pass
+
+
+@pytest.mark.parametrize("owner", ["other-host", "same-host-live"])
+async def test_sqlite_lock_takes_over_expired_lock(db_url, owner):
+    """Test fails if a lock that was not renewed within the lease is not taken over from any holder"""
+    host, pid = ("other-host", 99) if owner == "other-host" else (socket.gethostname(), 1)
+    async with DBManager.connect(db_url) as db:
+        await insert_lock_row(db, host, pid, age=EXPIRED)
+        async with db.lock(timeout=0):
+            rows = await lock_rows(db)
+            assert [(row["owner_host"], row["owner_pid"]) for row in rows] == [(socket.gethostname(), os.getpid())]
+
+
+async def test_sqlite_lock_keeps_lock_renewed_during_takeover(db_url, mocker):
+    """Test fails if a holder that renews between the stale check and the takeover loses its lock"""
+    path = make_url(db_url).database
+    assert path is not None
+
+    def renew_after_check(host, pid, renewed_at):
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("UPDATE esm_schema_lock SET acquired_at = '2099-01-01 00:00:00.000000'")
+        return True
+
+    async with DBManager.connect(db_url) as db:
+        await insert_lock_row(db, "other-host", 99, age=EXPIRED)
+        mocker.patch("esmigrate.internals.migration_lock.is_stale", side_effect=renew_after_check)
+        with pytest.raises(MigrationLockedError, match="held by other-host pid 99, last renewed at 20"):
+            async with db.lock(timeout=0):
+                pass
+        rows = await lock_rows(db)
+        assert [(row["owner_host"], row["acquired_at"].year) for row in rows] == [("other-host", 2099)]
+
+
+async def test_sqlite_lock_renewal_updates_only_its_own_row(db_url):
+    """Test fails if a renewal does not move the time of its own row or touches another namespace"""
+    async with DBManager.connect(db_url) as db:
+        await insert_lock_row(db, socket.gethostname(), os.getpid(), namespace="other", age=EXPIRED)
+        await insert_lock_row(db, socket.gethostname(), os.getpid(), age=EXPIRED)
+        before = datetime.now(UTC)
+        assert await renew_sqlite_lock(db._engine, "default") is True
+        renewed = {row["namespace"]: row["acquired_at"] for row in await lock_rows(db)}
+        assert before <= renewed["default"] <= datetime.now(UTC)
+        assert renewed["other"] < before
+
+
+@pytest.mark.parametrize("owner", [None, "other-host", "other-pid"])
+async def test_sqlite_lock_renewal_reports_lost_lock(db_url, owner):
+    """Test fails if renewing a lock that is gone or was taken over succeeds or changes the new holder's row"""
+    async with DBManager.connect(db_url) as db:
+        async with db.lock():
+            pass
+        if owner:
+            host, pid = ("other-host", os.getpid()) if owner == "other-host" else (socket.gethostname(), 1)
+            await insert_lock_row(db, host, pid, age=FRESH)
+        rows = await lock_rows(db)
+        assert await renew_sqlite_lock(db._engine, "default") is False
+        assert await lock_rows(db) == rows
 
 
 async def test_sqlite_lock_reports_unknown_holder_when_row_vanishes(db_url, mocker):
     """Test fails if a lock row disappearing between attempts is not reported cleanly"""
     mocker.patch("esmigrate.internals.migration_lock.try_insert_sqlite_lock", AsyncMock(return_value=False))
     async with DBManager.connect(db_url) as db:
-        with pytest.raises(MigrationLockedError, match="held by None pid None since unknown"):
+        with pytest.raises(MigrationLockedError, match="held by None pid None, last renewed at unknown"):
             async with db.lock(timeout=0):
                 pass
 
@@ -242,7 +334,7 @@ def fake_engine(dialect, conn):
     conn.execution_options = AsyncMock(return_value=conn)
     conn.dialect.name = dialect
 
-    @asynccontextmanager
+    @contextlib.asynccontextmanager
     async def connect():
         yield conn
 

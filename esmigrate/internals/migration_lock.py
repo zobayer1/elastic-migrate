@@ -4,15 +4,29 @@ import math
 import os
 import socket
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import Column, Integer, MetaData, String, Table, delete, insert, select, text
+from sqlalchemy import (
+    Column,
+    ColumnElement,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    and_,
+    delete,
+    insert,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from esmigrate.exceptions import MigrationLockedError
 from esmigrate.models import UTCDateTime
 
+LOCK_LEASE_S = 120
 LOCK_POLL_INTERVAL = 0.5
 LOCK_METADATA = MetaData()
 LOCK_TABLE = Table(
@@ -51,6 +65,22 @@ def process_exists(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def is_stale(host: str, pid: int, renewed_at: datetime) -> bool:
+    """Tell whether a holder let its lease expire or died on this host"""
+    if datetime.now(UTC) - renewed_at > timedelta(seconds=LOCK_LEASE_S):
+        return True
+    return host == socket.gethostname() and not process_exists(pid)
+
+
+def own_lock_filter(namespace: str) -> ColumnElement[bool]:
+    """Return the condition that selects the lock row of this process"""
+    return and_(
+        LOCK_TABLE.c.namespace == namespace,
+        LOCK_TABLE.c.owner_host == socket.gethostname(),
+        LOCK_TABLE.c.owner_pid == os.getpid(),
+    )
 
 
 async def poll(attempt: Callable[[], Awaitable[bool]], timeout: float) -> bool:
@@ -122,7 +152,7 @@ async def try_insert_sqlite_lock(engine: AsyncEngine, namespace: str, host: str,
 
 
 async def acquire_sqlite_lock(engine: AsyncEngine, namespace: str, timeout: float) -> None:
-    """Take the SQLite lock row, taking over stale rows of dead processes on this host"""
+    """Take the SQLite lock row, taking over stale rows and naming the holder on timeout"""
     host, pid = socket.gethostname(), os.getpid()
     async with engine.begin() as conn:
         await conn.run_sync(LOCK_METADATA.create_all)
@@ -134,34 +164,41 @@ async def acquire_sqlite_lock(engine: AsyncEngine, namespace: str, timeout: floa
         async with engine.begin() as conn:
             query = select(LOCK_TABLE).where(LOCK_TABLE.c.namespace == namespace)
             row = (await conn.execute(query)).mappings().first()
-            if row is None or row["owner_host"] != host or process_exists(row["owner_pid"]):
-                holder.update(row or {})
+            holder.update(row or {})
+            if row is None or not is_stale(row["owner_host"], row["owner_pid"], row["acquired_at"]):
                 return False
             await conn.execute(
                 delete(LOCK_TABLE).where(
-                    LOCK_TABLE.c.namespace == namespace, LOCK_TABLE.c.owner_pid == row["owner_pid"]
+                    LOCK_TABLE.c.namespace == namespace,
+                    LOCK_TABLE.c.owner_host == row["owner_host"],
+                    LOCK_TABLE.c.owner_pid == row["owner_pid"],
+                    LOCK_TABLE.c.acquired_at == row["acquired_at"],
                 )
             )
         return await try_insert_sqlite_lock(engine, namespace, host, pid)
 
     if not await poll(attempt, timeout):
-        since = holder.get("acquired_at")
-        stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ") if isinstance(since, datetime) else "unknown"
+        renewed_at = holder.get("acquired_at")
+        stamp = renewed_at.strftime("%Y-%m-%dT%H:%M:%SZ") if isinstance(renewed_at, datetime) else "unknown"
         raise MigrationLockedError(
-            f"Migration lock is held by {holder.get('owner_host')} pid {holder.get('owner_pid')} since {stamp}"
+            f"Migration lock is held by {holder.get('owner_host')} pid {holder.get('owner_pid')}, "
+            f"last renewed at {stamp}"
         )
+
+
+async def renew_sqlite_lock(engine: AsyncEngine, namespace: str) -> bool:
+    """Renew the lease of this process, returning False when the lock was lost"""
+    now = datetime.now(UTC)
+    async with engine.begin() as conn:
+        query = update(LOCK_TABLE).where(own_lock_filter(namespace)).values(acquired_at=now)
+        result = await conn.execute(query)
+    return result.rowcount > 0
 
 
 async def release_sqlite_lock(engine: AsyncEngine, namespace: str) -> None:
     """Delete the SQLite lock row of this process"""
     async with engine.begin() as conn:
-        await conn.execute(
-            delete(LOCK_TABLE).where(
-                LOCK_TABLE.c.namespace == namespace,
-                LOCK_TABLE.c.owner_host == socket.gethostname(),
-                LOCK_TABLE.c.owner_pid == os.getpid(),
-            )
-        )
+        await conn.execute(delete(LOCK_TABLE).where(own_lock_filter(namespace)))
 
 
 async def force_release_sqlite_lock(engine: AsyncEngine, namespace: str) -> bool:

@@ -92,7 +92,7 @@ def test_cli_commands_fail_when_migration_lock_is_held(runner, context, schema_d
     hold_lock(context)
     result = invoke(runner, command)
     assert result.exit_code == Errors.ERR_DB_LOCKED
-    assert "MigrationLockedError: Migration lock is held by other-host pid 4242 since" in result.output
+    assert "MigrationLockedError: Migration lock is held by other-host pid 4242, last renewed at" in result.output
     assert [(str(row.version), row.success) for row in stored_rows(context)] == [("1.0", False)]
 
 
