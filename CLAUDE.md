@@ -31,7 +31,7 @@ uv run pre-commit run --all-files                     # ruff check/format, white
 docker compose up -d --wait                           # ES 8.19 (plain :9200, HTTPS+auth :9201, mTLS :9202), PostgreSQL 17, MySQL 8.4
 uv run pytest -m integration                          # integration tests (all three DBs + real ES), no coverage floor
 docker compose down                                   # stop services (data is ephemeral)
-uv run --group docs sphinx-build -W --keep-going -b html -d docs/_build/doctrees docs docs/_build/html   # docs
+uv run --isolated --python 3.14 --group docs sphinx-build -W --keep-going -b html -d docs/_build/doctrees docs docs/_build/html   # docs
 uv build                                              # wheel + sdist
 uv lock --upgrade                                     # manual dependency update (no bots)
 ```
