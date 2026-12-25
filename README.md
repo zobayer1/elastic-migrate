@@ -201,7 +201,7 @@ over the whole project, including `tests/`.
 ### Documentation
 
 ```bash
-uv run --group docs sphinx-build -W --keep-going -b html -d docs/_build/doctrees docs docs/_build/html
+uv run --isolated --python 3.14 --group docs sphinx-build -W --keep-going -b html -d docs/_build/doctrees docs docs/_build/html
 ```
 
 Pages are MyST Markdown in `docs/`. Every `config.json` example in a `json` code block there is loaded by the test
