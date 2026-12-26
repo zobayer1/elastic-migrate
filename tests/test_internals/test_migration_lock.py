@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import insert, make_url, select
+from sqlalchemy.exc import OperationalError
 
 from esmigrate.exceptions import InvalidDBConnectionError, MigrationLockedError
 from esmigrate.internals import DBManager
@@ -21,10 +22,12 @@ from esmigrate.internals.migration_lock import (
     is_stale,
     mysql_lock_name,
     poll,
+    postgresql_lease_settings,
     postgresql_lock_key,
     process_exists,
     release_mysql_lock,
     release_postgresql_lock,
+    renew_server_lock,
     renew_sqlite_lock,
 )
 
@@ -38,10 +41,15 @@ def scalar_result(value):
     return result
 
 
-def fake_conn(*values):
+def fake_conn(*values, version=(17, 0)):
     conn = MagicMock()
+    conn.dialect.server_version_info = version
     conn.execute = AsyncMock(side_effect=[scalar_result(value) for value in values])
     return conn
+
+
+def executed(conn):
+    return [(str(call.args[0]), *call.args[1:]) for call in conn.execute.await_args_list]
 
 
 def dead_pid():
@@ -140,13 +148,42 @@ async def test_poll_retries_until_success_or_timeout(mocker):
     assert never.await_count == 1
 
 
-async def test_postgresql_lock_acquires_and_releases():
-    """Test fails if the PostgreSQL advisory lock is not taken and released with the key"""
-    conn = fake_conn(True, None)
+@pytest.mark.parametrize(
+    ("version", "settings"),
+    [
+        ((17, 2), {"idle_session_timeout": "120s"}),
+        ((14, 0), {"idle_session_timeout": "120s"}),
+        ((13, 9), {"tcp_keepalives_idle": "60", "tcp_keepalives_interval": "15", "tcp_keepalives_count": "4"}),
+        (None, {"tcp_keepalives_idle": "60", "tcp_keepalives_interval": "15", "tcp_keepalives_count": "4"}),
+    ],
+)
+def test_postgresql_lease_settings_by_version(version, settings):
+    """Test fails if a server is not given the session timeout it supports, adding up to the lease"""
+    assert postgresql_lease_settings(fake_conn(version=version)) == settings
+
+
+def test_postgresql_lease_settings_follow_the_lease(mocker):
+    """Test fails if the session timeout is not derived from the lease constant when it is read"""
+    mocker.patch("esmigrate.internals.migration_lock.LOCK_LEASE_S", 8)
+    assert postgresql_lease_settings(fake_conn()) == {"idle_session_timeout": "8s"}
+
+
+@pytest.mark.parametrize("version", [(17, 0), (13, 0)])
+async def test_postgresql_lock_acquires_and_releases(version):
+    """Test fails if the lease does not start after the advisory lock is taken and end after it is released"""
+    settings = postgresql_lease_settings(fake_conn(version=version))
+    conn = fake_conn(True, *settings, True, *settings, version=version)
     await acquire_postgresql_lock(conn, 42, timeout=0)
+    assert executed(conn) == [
+        ("SELECT pg_try_advisory_lock(:key)", {"key": 42}),
+        *(("SELECT set_config(:name, :value, false)", {"name": n, "value": v}) for n, v in settings.items()),
+    ]
+    conn.execute.reset_mock()
     await release_postgresql_lock(conn, 42)
-    statements = [str(call.args[0]) for call in conn.execute.await_args_list]
-    assert statements == ["SELECT pg_try_advisory_lock(:key)", "SELECT pg_advisory_unlock(:key)"]
+    assert executed(conn) == [
+        ("SELECT pg_advisory_unlock(:key)", {"key": 42}),
+        *((f"RESET {name}",) for name in settings),
+    ]
 
 
 @pytest.mark.parametrize(("holder", "message"), [(4242, "by PostgreSQL backend pid 4242"), (None, "held$")])
@@ -156,22 +193,45 @@ async def test_postgresql_lock_reports_holder(holder, message):
     with pytest.raises(MigrationLockedError, match=message):
         await acquire_postgresql_lock(conn, -(2**40) - 7, timeout=0)
     assert conn.execute.await_args_list[1].args[1] == {"classid": 0xFFFFFEFF, "objid": 0xFFFFFFF9}
+    assert conn.execute.await_count == 2
 
 
 async def test_mysql_lock_acquires_and_releases():
-    """Test fails if GET_LOCK and RELEASE_LOCK are not called with the lock name and rounded timeout"""
-    conn = fake_conn(1, 1)
+    """Test fails if the lease does not start after GET_LOCK, with a rounded timeout, and end after RELEASE_LOCK"""
+    conn = fake_conn(1, None, 1, None)
     await acquire_mysql_lock(conn, "esmigrate:x", timeout=1.2)
     await release_mysql_lock(conn, "esmigrate:x")
-    assert conn.execute.await_args_list[0].args[1] == {"name": "esmigrate:x", "timeout": 2}
-    assert str(conn.execute.await_args_list[1].args[0]) == "SELECT RELEASE_LOCK(:name)"
+    assert executed(conn) == [
+        ("SELECT GET_LOCK(:name, :timeout)", {"name": "esmigrate:x", "timeout": 2}),
+        ("SET SESSION wait_timeout = :lease", {"lease": LOCK_LEASE_S}),
+        ("SELECT RELEASE_LOCK(:name)", {"name": "esmigrate:x"}),
+        ("SET SESSION wait_timeout = DEFAULT",),
+    ]
 
 
 @pytest.mark.parametrize(("acquired", "holder", "message"), [(0, 17, "by MySQL connection 17"), (None, None, "held$")])
 async def test_mysql_lock_reports_holder(acquired, holder, message):
     """Test fails if a busy or failed GET_LOCK is not reported with the holding connection when known"""
+    conn = fake_conn(acquired, holder)
     with pytest.raises(MigrationLockedError, match=message):
-        await acquire_mysql_lock(fake_conn(acquired, holder), "esmigrate:x", timeout=0)
+        await acquire_mysql_lock(conn, "esmigrate:x", timeout=0)
+    assert conn.execute.await_count == 2
+
+
+@pytest.mark.parametrize(("value", "renewed"), [(1, True), (None, False)])
+async def test_server_lock_renewal_queries_the_lock_session(value, renewed):
+    """Test fails if a renewal does not query the lock connection or misreports its answer"""
+    conn = fake_conn(value)
+    assert await renew_server_lock(conn) is renewed
+    assert executed(conn) == [("SELECT 1",)]
+
+
+async def test_server_lock_renewal_propagates_database_errors():
+    """Test fails if a renewal on a closed lock session hides the database error"""
+    conn = fake_conn()
+    conn.execute.side_effect = OperationalError("SELECT 1", None, Exception("connection is closed"))
+    with pytest.raises(OperationalError, match="connection is closed"):
+        await renew_server_lock(conn)
 
 
 async def test_sqlite_lock_is_held_and_released(db_url):

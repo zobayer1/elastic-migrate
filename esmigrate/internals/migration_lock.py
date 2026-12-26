@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from esmigrate.exceptions import MigrationLockedError
 from esmigrate.models import UTCDateTime
 
+TCP_KEEPALIVE_COUNT = 4
 LOCK_LEASE_S = 120
 LOCK_POLL_INTERVAL = 0.5
 LOCK_METADATA = MetaData()
@@ -83,6 +84,22 @@ def own_lock_filter(namespace: str) -> ColumnElement[bool]:
     )
 
 
+def postgresql_lease_settings(conn: AsyncConnection) -> dict[str, str]:
+    """Return the session settings that end a silent lock session after the lease"""
+    if (conn.dialect.server_version_info or ()) >= (14,):
+        return {"idle_session_timeout": f"{LOCK_LEASE_S}s"}
+    return {
+        "tcp_keepalives_idle": f"{max(1, LOCK_LEASE_S // 2)}",
+        "tcp_keepalives_interval": f"{max(1, LOCK_LEASE_S // 8)}",
+        "tcp_keepalives_count": f"{TCP_KEEPALIVE_COUNT}",
+    }
+
+
+async def renew_server_lock(conn: AsyncConnection) -> bool:
+    """Renew the lease of the lock session with a query"""
+    return (await conn.execute(text("SELECT 1"))).scalar() == 1
+
+
 async def poll(attempt: Callable[[], Awaitable[bool]], timeout: float) -> bool:
     """Retry an attempt until it succeeds or the timeout passes"""
     loop = asyncio.get_running_loop()
@@ -97,7 +114,7 @@ async def poll(attempt: Callable[[], Awaitable[bool]], timeout: float) -> bool:
 
 
 async def acquire_postgresql_lock(conn: AsyncConnection, key: int, timeout: float) -> None:
-    """Take the PostgreSQL advisory lock, naming the holder on timeout"""
+    """Take the PostgreSQL advisory lock, apply lease settings, or name the holder on timeout"""
 
     async def attempt() -> bool:
         return bool((await conn.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": key})).scalar())
@@ -115,14 +132,22 @@ async def acquire_postgresql_lock(conn: AsyncConnection, key: int, timeout: floa
         detail = f" by PostgreSQL backend pid {holder}" if holder is not None else ""
         raise MigrationLockedError(f"Migration lock is held{detail}")
 
+    for name, value in postgresql_lease_settings(conn).items():
+        await conn.execute(
+            text("SELECT set_config(:name, :value, false)"),
+            {"name": name, "value": value},
+        )
+
 
 async def release_postgresql_lock(conn: AsyncConnection, key: int) -> None:
-    """Release the PostgreSQL advisory lock"""
+    """Release the PostgreSQL advisory lock and reset its lease settings"""
     await conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
+    for name in postgresql_lease_settings(conn):
+        await conn.execute(text(f"RESET {name}"))
 
 
 async def acquire_mysql_lock(conn: AsyncConnection, name: str, timeout: float) -> None:
-    """Take the MySQL named lock, naming the holder on timeout"""
+    """Take the MySQL named lock and start its lease, naming the holder on timeout"""
     acquired = (
         await conn.execute(text("SELECT GET_LOCK(:name, :timeout)"), {"name": name, "timeout": math.ceil(timeout)})
     ).scalar()
@@ -130,11 +155,16 @@ async def acquire_mysql_lock(conn: AsyncConnection, name: str, timeout: float) -
         holder = (await conn.execute(text("SELECT IS_USED_LOCK(:name)"), {"name": name})).scalar()
         detail = f" by MySQL connection {holder}" if holder is not None else ""
         raise MigrationLockedError(f"Migration lock is held{detail}")
+    await conn.execute(
+        text("SET SESSION wait_timeout = :lease"),
+        {"lease": LOCK_LEASE_S},
+    )
 
 
 async def release_mysql_lock(conn: AsyncConnection, name: str) -> None:
-    """Release the MySQL named lock"""
+    """Release the MySQL named lock and reset its lease"""
     await conn.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": name})
+    await conn.execute(text("SET SESSION wait_timeout = DEFAULT"))
 
 
 async def try_insert_sqlite_lock(engine: AsyncEngine, namespace: str, host: str, pid: int) -> bool:
