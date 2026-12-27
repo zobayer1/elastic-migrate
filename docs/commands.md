@@ -69,7 +69,7 @@ MySQL locks are released automatically and need no unlocking. See [](locking.md)
 | `20` | Schema database unreachable, unsupported or missing its schema. |
 | `21` | Schema database error, or the latest script failed. |
 | `22` | Schema version table uses the v1 layout; run `esmigrate init`. |
-| `23` | Migration lock held by another run. |
+| `23` | Migration lock held by another run, or lost during this one. |
 | `30` | `schema_dir` is not a directory. |
 | `31` | Script file name or content cannot be read or does not match the pattern. |
 | `32` | Script cannot be parsed. |
