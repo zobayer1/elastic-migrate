@@ -1,3 +1,4 @@
+import asyncio
 import os
 import signal
 import subprocess
@@ -11,7 +12,7 @@ import httpx
 import pytest
 
 from esmigrate.exceptions import Errors
-from esmigrate.internals import migration_lock
+from esmigrate.internals import DBManager, migration_lock
 from tests.integration.conftest import PROFILE
 from tests.integration.test_migrations import CREATE_INDEX, doc_count, versions, write_schemas
 
@@ -248,6 +249,30 @@ def test_frozen_upgrade_loses_the_lock_and_stops(
     assert result.exit_code == 0, result.output
     assert versions(stored_rows()) == [("1.0", True), ("1.1", True)]
     assert doc_count(es, es_index) == 1
+
+
+async def wait_until_unlocked(db):
+    async with asyncio.timeout(10):
+        while await db.is_locked():
+            await asyncio.sleep(0.1)
+
+
+async def test_lock_check_follows_another_process(db_url, lock_holder):
+    """Test fails if a lock held by another process is missed, reported after it ends or taken by the check"""
+    async with DBManager.connect(db_url) as db, DBManager.connect(db_url, namespace="other") as other:
+        assert await db.is_locked() is False
+        holder = await asyncio.to_thread(lock_holder)
+        assert await db.is_locked() is True
+        assert await other.is_locked() is False
+        await asyncio.to_thread(release, holder)
+        await wait_until_unlocked(db)
+        holder = await asyncio.to_thread(lock_holder)
+        assert await db.is_locked() is True
+        holder.send_signal(signal.SIGKILL)
+        await asyncio.to_thread(holder.wait)
+        await wait_until_unlocked(db)
+        async with db.lock(timeout=0):
+            assert await other.is_locked() is False
 
 
 def test_audit_log_records_lock(esmigrate, profile, schema_dir, es_index, tmp_path):

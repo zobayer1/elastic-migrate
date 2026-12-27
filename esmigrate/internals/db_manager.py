@@ -33,13 +33,16 @@ from esmigrate.internals.migration_lock import (
     acquire_postgresql_lock,
     acquire_sqlite_lock,
     force_release_sqlite_lock,
+    mysql_lock_holder,
     mysql_lock_name,
+    postgresql_lock_holder,
     postgresql_lock_key,
     release_mysql_lock,
     release_postgresql_lock,
     release_sqlite_lock,
     renew_server_lock,
     renew_sqlite_lock,
+    sqlite_lock_held,
 )
 from esmigrate.models import Base, SchemaHistory, SchemaState
 
@@ -213,6 +216,24 @@ class DBManager:
                     conn=conn,
                 ):
                     yield
+
+    async def is_locked(self) -> bool:
+        """Tell whether a run holds the migration lock, without taking it"""
+        dialect = self._engine.dialect.name
+        if dialect == "sqlite":
+            return await sqlite_lock_held(self._engine, self.namespace)
+        if dialect not in ("postgresql", "mysql"):
+            raise InvalidDBConnectionError(f"Migration locks are not supported for {dialect}")
+        async with self._engine.connect() as conn:
+            identity = await self._lock_identity(conn)
+
+            if dialect == "postgresql":
+                key = postgresql_lock_key(identity)
+                return await postgresql_lock_holder(conn, key) is not None
+
+            # MySQL, otherwise
+            name = mysql_lock_name(identity)
+            return await mysql_lock_holder(conn, name) is not None
 
     async def start_run(self, direction: Direction, migration: Migration) -> ScriptRun:
         """Commit the start of a run before its first request"""

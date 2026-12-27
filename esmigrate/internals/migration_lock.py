@@ -16,6 +16,7 @@ from sqlalchemy import (
     and_,
     delete,
     insert,
+    inspect,
     select,
     text,
     update,
@@ -138,6 +139,46 @@ def postgresql_lease_settings(conn: AsyncConnection) -> dict[str, str]:
     }
 
 
+async def postgresql_lock_holder(conn: AsyncConnection, key: int) -> int | None:
+    """Return the backend pid that holds the advisory lock, if any"""
+    return (
+        await conn.execute(
+            text(
+                "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
+                "AND classid = :classid AND objid = :objid"
+            ),
+            {"classid": (key >> 32) & 0xFFFFFFFF, "objid": key & 0xFFFFFFFF},
+        )
+    ).scalar()
+
+
+async def mysql_lock_holder(conn: AsyncConnection, name: str) -> int | None:
+    """Return the connection ID that holds the named lock, if any"""
+    return (await conn.execute(text("SELECT IS_USED_LOCK(:name)"), {"name": name})).scalar()
+
+
+async def sqlite_lock_held(engine: AsyncEngine, namespace: str) -> bool:
+    """Return whether a non-stale SQLite lock row exists for the namespace"""
+    async with engine.connect() as conn:
+        exists = await conn.run_sync(lambda sync_conn: inspect(sync_conn).has_table(LOCK_TABLE.name))
+        if not exists:
+            return False
+
+        row = (
+            await conn.execute(
+                select(
+                    LOCK_TABLE.c.owner_host,
+                    LOCK_TABLE.c.owner_pid,
+                    LOCK_TABLE.c.acquired_at,
+                ).where(LOCK_TABLE.c.namespace == namespace)
+            )
+        ).first()
+        if row is None:
+            return False
+
+    return not is_stale(row.owner_host, row.owner_pid, row.acquired_at)
+
+
 async def renew_server_lock(conn: AsyncConnection) -> bool:
     """Renew the lease of the lock session with a query"""
     return (await conn.execute(text("SELECT 1"))).scalar() == 1
@@ -163,15 +204,7 @@ async def acquire_postgresql_lock(conn: AsyncConnection, key: int, timeout: floa
         return bool((await conn.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": key})).scalar())
 
     if not await poll(attempt, timeout):
-        holder = (
-            await conn.execute(
-                text(
-                    "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
-                    "AND classid = :classid AND objid = :objid"
-                ),
-                {"classid": (key >> 32) & 0xFFFFFFFF, "objid": key & 0xFFFFFFFF},
-            )
-        ).scalar()
+        holder = await postgresql_lock_holder(conn, key)
         detail = f" by PostgreSQL backend pid {holder}" if holder is not None else ""
         raise MigrationLockedError(f"Migration lock is held{detail}")
 
@@ -195,7 +228,7 @@ async def acquire_mysql_lock(conn: AsyncConnection, name: str, timeout: float) -
         await conn.execute(text("SELECT GET_LOCK(:name, :timeout)"), {"name": name, "timeout": math.ceil(timeout)})
     ).scalar()
     if acquired != 1:
-        holder = (await conn.execute(text("SELECT IS_USED_LOCK(:name)"), {"name": name})).scalar()
+        holder = await mysql_lock_holder(conn, name)
         detail = f" by MySQL connection {holder}" if holder is not None else ""
         raise MigrationLockedError(f"Migration lock is held{detail}")
     await conn.execute(

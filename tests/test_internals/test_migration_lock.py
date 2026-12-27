@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import insert, make_url, select
+from sqlalchemy import insert, inspect, make_url, select
 from sqlalchemy.exc import OperationalError
 
 from esmigrate.commons import Direction
@@ -22,15 +22,18 @@ from esmigrate.internals.migration_lock import (
     acquire_mysql_lock,
     acquire_postgresql_lock,
     is_stale,
+    mysql_lock_holder,
     mysql_lock_name,
     poll,
     postgresql_lease_settings,
+    postgresql_lock_holder,
     postgresql_lock_key,
     process_exists,
     release_mysql_lock,
     release_postgresql_lock,
     renew_server_lock,
     renew_sqlite_lock,
+    sqlite_lock_held,
 )
 from tests.test_internals.db_helpers import execute, history_rows, migration, record, state_rows
 
@@ -240,6 +243,24 @@ async def test_mysql_lock_reports_holder(acquired, holder, message):
     assert conn.execute.await_count == 2
 
 
+@pytest.mark.parametrize("holder", [4242, None])
+async def test_postgresql_lock_holder_reads_the_granted_lock(holder):
+    """Test fails if the holder of an advisory lock is not looked up by both halves of its key"""
+    conn = fake_conn(holder)
+    assert await postgresql_lock_holder(conn, -(2**40) - 7) == holder
+    ((query, parameters),) = executed(conn)
+    assert "FROM pg_locks WHERE locktype = 'advisory' AND granted" in query
+    assert parameters == {"classid": 0xFFFFFEFF, "objid": 0xFFFFFFF9}
+
+
+@pytest.mark.parametrize("holder", [17, None])
+async def test_mysql_lock_holder_reads_the_named_lock(holder):
+    """Test fails if the holder of a named lock is not looked up by its name"""
+    conn = fake_conn(holder)
+    assert await mysql_lock_holder(conn, "esmigrate:x") == holder
+    assert executed(conn) == [("SELECT IS_USED_LOCK(:name)", {"name": "esmigrate:x"})]
+
+
 @pytest.mark.parametrize(("value", "renewed"), [(1, True), (None, False)])
 async def test_server_lock_renewal_queries_the_lock_session(value, renewed):
     """Test fails if a renewal does not query the lock connection or misreports its answer"""
@@ -409,6 +430,37 @@ async def test_force_unlock_removes_stuck_sqlite_lock(db_url):
             pass
 
 
+async def test_sqlite_lock_check_does_not_create_the_table(db_url):
+    """Test fails if checking a database that was never locked fails or creates the lock table"""
+    async with DBManager.connect(db_url) as db:
+        assert await db.is_locked() is False
+        async with db._engine.connect() as conn:
+            assert not await conn.run_sync(lambda sync_conn: inspect(sync_conn).has_table(LOCK_TABLE.name))
+
+
+async def test_sqlite_lock_check_follows_the_lock(db_url):
+    """Test fails if the lock is not reported exactly while it is held, or is reported for another namespace"""
+    async with DBManager.connect(db_url) as db, DBManager.connect(db_url, namespace="other") as other:
+        async with db.lock():
+            assert await db.is_locked() is True
+            assert await other.is_locked() is False
+        assert await db.is_locked() is False
+
+
+@pytest.mark.parametrize(
+    ("host", "age", "held"),
+    [("other-host", FRESH, True), ("other-host", EXPIRED, False), ("local", FRESH, False)],
+)
+async def test_sqlite_lock_check_ignores_stale_holders(db_url, host, age, held):
+    """Test fails if an expired or dead holder counts as running, or if the check changes the lock row"""
+    host = socket.gethostname() if host == "local" else host
+    async with DBManager.connect(db_url) as db:
+        await insert_lock_row(db, host, dead_pid(), age=age)
+        before = await lock_rows(db)
+        assert await sqlite_lock_held(db._engine, "default") is held
+        assert await lock_rows(db) == before
+
+
 def fake_engine(dialect, conn):
     engine = MagicMock()
     engine.dialect.name = dialect
@@ -448,12 +500,40 @@ async def test_db_manager_lock_dispatches_by_dialect(mocker, dialect, schema, va
     assert acquire_mock.await_args.args[1:] == (expected, 3)
 
 
+@pytest.mark.parametrize(
+    ("dialect", "schema", "values", "function", "identity"),
+    [
+        ("postgresql", None, ["public"], "postgresql_lock_holder", "appdb:public:billing"),
+        ("postgresql", "tenant", [], "postgresql_lock_holder", "appdb:tenant:billing"),
+        ("mysql", None, [], "mysql_lock_holder", "appdb:appdb:billing"),
+    ],
+)
+@pytest.mark.parametrize("holder", [17, None])
+async def test_server_lock_check_uses_the_key_of_the_lock(mocker, dialect, schema, values, function, identity, holder):
+    """Test fails if the check looks for another key than lock() takes or misreports whether it has a holder"""
+    conn = fake_conn(*values)
+    find_holder = mocker.patch(f"esmigrate.internals.db_manager.{function}", AsyncMock(return_value=holder))
+    db = DBManager(fake_engine(dialect, conn), namespace="billing", schema=schema)
+    assert await db.is_locked() is (holder is not None)
+    expected = postgresql_lock_key(identity) if dialect == "postgresql" else mysql_lock_name(identity)
+    find_holder.assert_awaited_once()
+    assert find_holder.await_args is not None
+    assert find_holder.await_args.args[1:] == (expected,)
+
+
 async def test_db_manager_lock_rejects_unsupported_dialect():
     """Test fails if a database without lock support is used without an error"""
     db = DBManager(fake_engine("mssql", fake_conn()))
     with pytest.raises(InvalidDBConnectionError, match="not supported for mssql"):
         async with db.lock():
             pass
+
+
+async def test_lock_check_rejects_unsupported_dialect():
+    """Test fails if the lock check runs on a database without lock support"""
+    db = DBManager(fake_engine("mssql", fake_conn()))
+    with pytest.raises(InvalidDBConnectionError, match="not supported for mssql"):
+        await db.is_locked()
 
 
 async def test_force_unlock_is_not_applicable_to_server_databases():
