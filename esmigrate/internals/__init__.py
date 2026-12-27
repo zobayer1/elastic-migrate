@@ -3,6 +3,7 @@ from esmigrate.internals.db_manager import DBManager
 from esmigrate.internals.glob_loader import GlobLoader, pair_scripts
 from esmigrate.internals.http_handler import HTTPHandler
 from esmigrate.internals.legacy_layout import LEGACY_TABLE, Layout
+from esmigrate.internals.migration_status import State, VersionStatus, version_statuses
 from esmigrate.internals.script_parser import ScriptParser
 
 __all__ = [
@@ -12,6 +13,9 @@ __all__ = [
     "HTTPHandler",
     "Layout",
     "ScriptParser",
+    "State",
+    "VersionStatus",
     "create_tables_sql",
     "pair_scripts",
+    "version_statuses",
 ]

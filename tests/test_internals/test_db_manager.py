@@ -1,7 +1,9 @@
+import asyncio
 import getpass
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -448,3 +450,170 @@ async def test_db_manager_isolates_namespaces(db_url):
         await alpha.delete_all_schema(cutoff_rank=3)
         assert [row.version for row in await alpha.find_all_schema()] == [MigVersion(1, 0), MigVersion(1, 1)]
         assert await beta.find_all_schema() == []
+
+
+async def start_down(db, text="1.0"):
+    return await db.start_run(Direction.DOWN, migration(text))
+
+
+def summary(rows):
+    return [(str(row.version), row.success, str(row.direction)) for row in rows]
+
+
+def patch_lock_check(mocker, db, *steps):
+    """Run one step, which returns whether the lock is held, at each lock check"""
+    remaining = iter(steps)
+
+    async def is_locked():
+        return await next(remaining)()
+
+    return mocker.patch.object(db, "is_locked", side_effect=is_locked)
+
+
+async def test_find_recorded_versions_returns_the_stored_values(db_with_success_row):
+    """Test fails if a recorded version does not carry the values of its state and history rows"""
+    (row,) = await db_with_success_row.find_recorded_versions()
+    state = await db_with_success_row.find_latest_schema()
+    (entry,) = await db_with_success_row.find_history()
+    assert state is not None
+    assert row.version == MigVersion(1, 0)
+    assert row.installed_rank == 1
+    assert row.installed_on == state.installed_on
+    assert row.installed_on.tzinfo == UTC
+    assert row.script == "V1_0__twitter.up.esm"
+    assert row.success is True
+    assert row.direction is Direction.UP
+    assert row.run_id == entry.id
+
+
+async def test_find_recorded_versions_takes_the_direction_of_the_last_run(db_with_success_row):
+    """Test fails if a failed down is reported as a failed up, or affects the other versions"""
+    await record(db_with_success_row, "1.1")
+    run = await start_down(db_with_success_row, "1.1")
+    await db_with_success_row.finish_run(run, False, 5, "results")
+    rows = await db_with_success_row.find_recorded_versions()
+    assert summary(rows) == [("1.0", True, "up"), ("1.1", False, "down")]
+    assert rows[1].run_id == run.history_id
+
+
+async def test_find_recorded_versions_ignores_force_and_reset_history(db_with_success_row, db_url):
+    """Test fails if a force or reset history row replaces the last run of a version"""
+    (before,) = await db_with_success_row.find_recorded_versions()
+    for operation in ("force", "reset"):
+        execute(
+            db_url,
+            "INSERT INTO esm_schema_history (namespace, version_base, version_rank, operation, success) "
+            f"VALUES ('default', 1, 0, '{operation}', 1)",
+        )
+    assert await db_with_success_row.find_recorded_versions() == [before]
+
+
+async def test_find_recorded_versions_without_history(db_with_success_row, db_url):
+    """Test fails if a version without a history row is left out or has no direction"""
+    execute(db_url, "DELETE FROM esm_schema_history")
+    rows = await db_with_success_row.find_recorded_versions()
+    assert summary(rows) == [("1.0", True, "up")]
+    assert rows[0].run_id is None
+
+
+async def test_find_recorded_versions_keeps_namespaces_apart(db_url):
+    """Test fails if rows or runs of another namespace are returned"""
+    async with (
+        DBManager.connect(db_url, namespace="alpha") as alpha,
+        DBManager.connect(db_url, namespace="beta") as beta,
+    ):
+        await record(alpha)
+        await record(beta)
+        await record(beta, "1.1")
+        run = await start_down(beta, "1.1")
+        await beta.finish_run(run, True, 5, "results")
+        await start_down(beta)
+        assert summary(await alpha.find_recorded_versions()) == [("1.0", True, "up")]
+        assert summary(await beta.find_recorded_versions()) == [("1.0", None, "down")]
+
+
+async def test_find_recorded_versions_reads_once_without_results(db_with_success_row):
+    """Test fails if rows and history are read in separate statements or the stored responses are loaded"""
+    statements = []
+
+    def collect(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = db_with_success_row._engine.sync_engine
+    event.listen(engine, "before_cursor_execute", collect)
+    await db_with_success_row.find_recorded_versions()
+    event.remove(engine, "before_cursor_execute", collect)
+    assert len(statements) == 1
+    assert "query_results" not in statements[0]
+
+
+@pytest.mark.parametrize("success", [True, False])
+async def test_read_state_skips_the_lock_check_when_every_run_finished(db_manager, mocker, success):
+    """Test fails if the lock is checked although no run is unfinished"""
+    await record(db_manager, success=success)
+    lock_check = patch_lock_check(mocker, db_manager)
+    rows, running = await db_manager.read_state()
+    assert (summary(rows), running) == ([("1.0", success, "up")], False)
+    lock_check.assert_not_called()
+
+
+async def test_read_state_of_an_empty_database(db_manager):
+    """Test fails if an empty database is not read as nothing recorded and nothing running"""
+    assert await db_manager.read_state() == ([], False)
+
+
+async def test_read_state_tells_running_from_interrupted(db_with_success_row):
+    """Test fails if an unfinished run is not running while the lock is held and interrupted afterwards"""
+    async with db_with_success_row.lock():
+        await db_with_success_row.start_run(Direction.UP, migration("1.1"))
+        rows, running = await db_with_success_row.read_state()
+        assert (summary(rows), running) == ([("1.0", True, "up"), ("1.1", None, "up")], True)
+    rows, running = await db_with_success_row.read_state()
+    assert (summary(rows), running) == ([("1.0", True, "up"), ("1.1", None, "up")], False)
+
+
+async def test_read_state_of_an_interrupted_run_without_history(db_manager, db_url):
+    """Test fails if an unfinished row without a history row is not read as interrupted"""
+    await db_manager.start_run(Direction.UP, migration("1.0"))
+    execute(db_url, "DELETE FROM esm_schema_history")
+    rows, running = await asyncio.wait_for(db_manager.read_state(), 5)
+    assert (summary(rows), running) == ([("1.0", None, "up")], False)
+
+
+async def test_read_state_notices_a_run_that_finishes_before_the_lock_check(db_manager, mocker):
+    """Test fails if a run that finished between the two reads is reported as interrupted"""
+    run = await db_manager.start_run(Direction.UP, migration("1.0"))
+
+    async def finish():
+        await db_manager.finish_run(run, True, 5, "results")
+        return False
+
+    lock_check = patch_lock_check(mocker, db_manager, finish)
+    rows, running = await db_manager.read_state()
+    assert (summary(rows), running) == ([("1.0", True, "up")], False)
+    assert lock_check.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("direction", "text", "expected"),
+    [
+        (Direction.UP, "1.1", [("1.0", True, "up"), ("1.1", None, "up")]),
+        (Direction.DOWN, "1.0", [("1.0", None, "down")]),
+    ],
+)
+async def test_read_state_checks_the_lock_again_for_a_new_run(db_manager, mocker, direction, text, expected):
+    """Test fails if a run that started between the two reads is reported as interrupted"""
+    run = await db_manager.start_run(Direction.UP, migration("1.0"))
+
+    async def replace_run():
+        await db_manager.finish_run(run, True, 5, "results")
+        await db_manager.start_run(direction, migration(text))
+        return False
+
+    async def held():
+        return True
+
+    lock_check = patch_lock_check(mocker, db_manager, replace_run, held)
+    rows, running = await db_manager.read_state()
+    assert (summary(rows), running) == (expected, True)
+    assert lock_check.call_count == 2

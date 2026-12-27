@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from esmigrate.exceptions import Errors
-from esmigrate.internals import DBManager, migration_lock
+from esmigrate.internals import DBManager, migration_lock, version_statuses
 from tests.integration.conftest import PROFILE
 from tests.integration.test_migrations import CREATE_INDEX, doc_count, versions, write_schemas
 
@@ -273,6 +273,23 @@ async def test_lock_check_follows_another_process(db_url, lock_holder):
         await wait_until_unlocked(db)
         async with db.lock(timeout=0):
             assert await other.is_locked() is False
+
+
+def test_state_tells_a_running_upgrade_from_an_interrupted_one(db_url, interrupted_upgrade):
+    """Test fails if an upgrade is not running while its process lives and interrupted after it is killed"""
+
+    async def read(ended=False):
+        async with DBManager.connect(db_url) as db:
+            if ended:
+                await wait_until_unlocked(db)
+            statuses = version_statuses([], *await db.read_state())
+            return [(str(status.version), str(status.state), str(status.direction)) for status in statuses]
+
+    process = interrupted_upgrade()
+    assert asyncio.run(read()) == [("1.0", "running", "up")]
+    process.send_signal(signal.SIGKILL)
+    process.wait()
+    assert asyncio.run(read(ended=True)) == [("1.0", "interrupted", "up")]
 
 
 def test_audit_log_records_lock(esmigrate, profile, schema_dir, es_index, tmp_path):

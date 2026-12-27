@@ -10,13 +10,16 @@ from sqlalchemy import (
     ColumnElement,
     Executable,
     Update,
+    and_,
     delete,
+    func,
     select,
     text,
     update,
 )
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from esmigrate.commons import DEFAULT_NAMESPACE, Direction, Migration, MigVersion
 from esmigrate.exceptions import (
@@ -44,6 +47,7 @@ from esmigrate.internals.migration_lock import (
     renew_sqlite_lock,
     sqlite_lock_held,
 )
+from esmigrate.internals.migration_status import RecordedVersion
 from esmigrate.models import Base, SchemaHistory, SchemaState
 
 
@@ -308,6 +312,75 @@ class DBManager:
         if self._engine.dialect.name != "sqlite":
             return None
         return await force_release_sqlite_lock(self._engine, self.namespace)
+
+    async def find_recorded_versions(self) -> list[RecordedVersion]:
+        """Return every recorded version joined with its latest history run"""
+        latest_ids = (
+            select(func.max(SchemaHistory.id))
+            .where(SchemaHistory.namespace == self.namespace, SchemaHistory.operation.in_(list(Direction)))
+            .group_by(SchemaHistory.version_base, SchemaHistory.version_rank)
+        )
+        latest_history = aliased(SchemaHistory)
+        query = (
+            select(
+                SchemaState.version_base,
+                SchemaState.version_rank,
+                latest_history.operation,
+                SchemaState.installed_rank,
+                SchemaState.installed_on,
+                SchemaState.script,
+                SchemaState.success,
+                latest_history.id,
+            )
+            .outerjoin(
+                latest_history,
+                and_(
+                    latest_history.namespace == SchemaState.namespace,
+                    latest_history.version_base == SchemaState.version_base,
+                    latest_history.version_rank == SchemaState.version_rank,
+                    latest_history.id.in_(latest_ids),
+                ),
+            )
+            .where(SchemaState.namespace == self.namespace)
+            .order_by(SchemaState.installed_rank)
+        )
+
+        async with self._sessionmaker() as session:
+            rows = await session.execute(query)
+            return [
+                RecordedVersion(
+                    version=MigVersion(version_base, version_rank),
+                    direction=Direction(direction or Direction.UP),
+                    installed_rank=installed_rank,
+                    installed_on=installed_on,
+                    script=script,
+                    success=success,
+                    run_id=run_id,
+                )
+                for (
+                    version_base,
+                    version_rank,
+                    direction,
+                    installed_rank,
+                    installed_on,
+                    script,
+                    success,
+                    run_id,
+                ) in rows
+            ]
+
+    async def read_state(self) -> tuple[list[RecordedVersion], bool]:
+        """Return the recorded versions and whether a migration run is currently in progress"""
+        rows = await self.find_recorded_versions()
+        while True:
+            null_ids = {row.run_id for row in rows if row.success is None}
+            if not null_ids:
+                return rows, False
+            if await self.is_locked():
+                return rows, True
+            rows = await self.find_recorded_versions()
+            if {row.run_id for row in rows if row.success is None} == null_ids:
+                return rows, False
 
     async def find_schema_by_version(self, version: MigVersion) -> SchemaState | None:
         """Return the state row of a version, if recorded"""
