@@ -1,6 +1,7 @@
+import asyncio
 import getpass
-from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Self
@@ -21,11 +22,13 @@ from esmigrate.commons import DEFAULT_NAMESPACE, Direction, Migration, MigVersio
 from esmigrate.exceptions import (
     InvalidDBConnectionError,
     LegacySchemaTableError,
+    MigrationLockedError,
     SchemaVersionSqlDbError,
 )
 from esmigrate.internals.db_engine import check_schema_exists, create_engine, verify_schema_columns
 from esmigrate.internals.legacy_layout import Layout, copy_old_rows, detect_layout
 from esmigrate.internals.migration_lock import (
+    LockHeartbeat,
     acquire_mysql_lock,
     acquire_postgresql_lock,
     acquire_sqlite_lock,
@@ -35,6 +38,8 @@ from esmigrate.internals.migration_lock import (
     release_mysql_lock,
     release_postgresql_lock,
     release_sqlite_lock,
+    renew_server_lock,
+    renew_sqlite_lock,
 )
 from esmigrate.models import Base, SchemaHistory, SchemaState
 
@@ -100,6 +105,7 @@ class DBManager:
         self.namespace = namespace
         self.schema = schema
         self.upgraded_from = upgraded_from
+        self._heartbeat: LockHeartbeat | None = None
 
     @classmethod
     @asynccontextmanager
@@ -146,15 +152,43 @@ class DBManager:
             await base_engine.dispose()
 
     @asynccontextmanager
+    async def _keep_lock(
+        self,
+        renew: Callable[[], Awaitable[bool]],
+        release: Callable[[], Awaitable[None]],
+        conn: AsyncConnection | None = None,
+    ) -> AsyncGenerator[None, None]:
+        """Renew the lock until the block exits, then release it unless it was lost"""
+        heartbeat = LockHeartbeat(renew)
+        self._heartbeat = heartbeat
+        task = asyncio.create_task(heartbeat.run())
+        try:
+            yield
+        finally:
+            heartbeat.stop()
+            await task
+            self._heartbeat = None
+
+            released = False
+            if not heartbeat.lost:
+                with suppress(SQLAlchemyError):
+                    await release()
+                    released = True
+
+            if not released and conn is not None:
+                await conn.invalidate()
+
+    @asynccontextmanager
     async def lock(self, timeout: float = 0) -> AsyncGenerator[None, None]:
         """Hold the migration lock of the namespace for the duration of the block"""
         dialect = self._engine.dialect.name
         if dialect == "sqlite":
             await acquire_sqlite_lock(self._engine, self.namespace, timeout)
-            try:
+            async with self._keep_lock(
+                renew=lambda: renew_sqlite_lock(self._engine, self.namespace),
+                release=lambda: release_sqlite_lock(self._engine, self.namespace),
+            ):
                 yield
-            finally:
-                await release_sqlite_lock(self._engine, self.namespace)
             return
         if dialect not in ("postgresql", "mysql"):
             raise InvalidDBConnectionError(f"Migration locks are not supported for {dialect}")
@@ -164,20 +198,26 @@ class DBManager:
             if dialect == "postgresql":
                 key = postgresql_lock_key(identity)
                 await acquire_postgresql_lock(conn, key, timeout)
-                try:
+                async with self._keep_lock(
+                    renew=lambda: renew_server_lock(conn),
+                    release=lambda: release_postgresql_lock(conn, key),
+                    conn=conn,
+                ):
                     yield
-                finally:
-                    await release_postgresql_lock(conn, key)
             else:
                 name = mysql_lock_name(identity)
                 await acquire_mysql_lock(conn, name, timeout)
-                try:
+                async with self._keep_lock(
+                    renew=lambda: renew_server_lock(conn),
+                    release=lambda: release_mysql_lock(conn, name),
+                    conn=conn,
+                ):
                     yield
-                finally:
-                    await release_mysql_lock(conn, name)
 
     async def start_run(self, direction: Direction, migration: Migration) -> ScriptRun:
         """Commit the start of a run before its first request"""
+        if self._heartbeat and self._heartbeat.lost:
+            raise MigrationLockedError("Migration lock was lost, check for other runs and run the command again")
         user = getpass.getuser()
         now = datetime.now(UTC)
         version = migration.version

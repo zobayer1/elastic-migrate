@@ -1,4 +1,7 @@
+import asyncio
+
 import pytest
+from httpx import Response
 
 from esmigrate import cli
 from esmigrate.exceptions import Errors, InvalidConfigurationError
@@ -9,6 +12,7 @@ from tests.test_cli.helpers import (
     hold_lock,
     invoke,
     lock_rows,
+    raw_rows,
     seed,
     stored_rows,
     write_schema,
@@ -104,6 +108,25 @@ def test_cli_upgrade_releases_lock(runner, context, schema_dir, respx_mock, outc
     result = invoke(runner, "upgrade")
     assert result.exit_code == (0 if outcome == "success" else Errors.ERR_ES_HTTPERROR)
     assert lock_rows(context) == []
+
+
+def test_cli_upgrade_stops_after_losing_the_lock(runner, context, schema_dir, respx_mock, mocker):
+    """Test fails if a script starts after the lock is lost or the script in progress is not recorded"""
+    mocker.patch("esmigrate.internals.migration_lock.LOCK_HEARTBEAT_S", 0.02)
+    write_schema(schema_dir, "V1_0__create_twitter.esm")
+    write_schema(schema_dir, "V1_1__create_facebook.esm", "GET facebook")
+
+    async def lose_lock(request):
+        raw_rows(context, "UPDATE esm_schema_lock SET owner_host = 'other-host'")
+        await asyncio.sleep(0.3)
+        return Response(200)
+
+    respx_mock.get(f"{ES_HOST}/twitter").mock(side_effect=lose_lock)
+    result = invoke(runner, "upgrade")
+    assert result.exit_code == Errors.ERR_DB_LOCKED, result.output
+    assert "MigrationLockedError: Migration lock was lost" in result.output
+    assert [(str(row.version), row.success) for row in stored_rows(context)] == [("1.0", True)]
+    assert [row["owner_host"] for row in lock_rows(context)] == ["other-host"]
 
 
 def test_cli_logs_lock_lifecycle(runner, context, tmp_path):

@@ -28,6 +28,7 @@ from esmigrate.models import UTCDateTime
 
 TCP_KEEPALIVE_COUNT = 4
 LOCK_LEASE_S = 120
+LOCK_HEARTBEAT_S = 30
 LOCK_POLL_INTERVAL = 0.5
 LOCK_METADATA = MetaData()
 LOCK_TABLE = Table(
@@ -38,6 +39,48 @@ LOCK_TABLE = Table(
     Column("owner_pid", Integer, nullable=False),
     Column("acquired_at", UTCDateTime, nullable=False),
 )
+
+
+class LockHeartbeat:
+    """Background renewal of a held migration lock"""
+
+    def __init__(self, renew: Callable[[], Awaitable[bool]]) -> None:
+        self._renew = renew
+        self._renewed_at = datetime.now(UTC)
+        self._stopped = asyncio.Event()
+        self._failed = False
+
+    async def _beat(self) -> None:
+        """Renew the lock once, treating any failure as a lost lock"""
+        now = datetime.now(UTC)
+        try:
+            async with asyncio.timeout(LOCK_HEARTBEAT_S):
+                renewed = await self._renew()
+        except Exception:
+            renewed = False
+        if renewed:
+            self._renewed_at = now
+        else:
+            self._failed = True
+
+    async def run(self) -> None:
+        """Renew the lock at every interval until stopped or lost"""
+        while not self._failed:
+            try:
+                async with asyncio.timeout(LOCK_HEARTBEAT_S):
+                    await self._stopped.wait()
+                return
+            except TimeoutError:
+                await self._beat()
+
+    def stop(self) -> None:
+        """End the heartbeat after any renewal in progress"""
+        self._stopped.set()
+
+    @property
+    def lost(self) -> bool:
+        """Whether a renewal failed or the lease ran out"""
+        return self._failed or (datetime.now(UTC) - self._renewed_at > timedelta(seconds=LOCK_LEASE_S))
 
 
 def lock_digest(identity: str) -> bytes:
