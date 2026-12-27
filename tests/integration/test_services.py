@@ -5,7 +5,7 @@ from esmigrate.exceptions import Errors
 
 
 def test_elasticsearch_8_is_running(es_url):
-    """Test fails if the compose elasticsearch service is not an 8.x cluster"""
+    """Test fails if the compose Elasticsearch service is not an 8.x cluster"""
     assert httpx.get(es_url, timeout=5).json()["version"]["number"].startswith("8.")
 
 
@@ -13,7 +13,7 @@ def test_init_creates_schema_table_on_each_backend(esmigrate):
     """Test fails if `esmigrate init` cannot create the schema table on SQLite, PostgreSQL or MySQL"""
     result = esmigrate("init")
     assert result.exit_code == 0, result.output
-    assert "Schema version database initialized" in result.output
+    assert "Schema database initialized" in result.output
     assert esmigrate("init").exit_code == 0
 
 

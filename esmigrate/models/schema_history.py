@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Index, LargeBinary, String, Text
+from sqlalchemy import Index, LargeBinary, String, Table, Text
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -9,6 +9,8 @@ from esmigrate.models.types import UTCDateTime
 
 
 class SchemaHistory(Base):
+    """Append-only history row, one per script run, force or reset"""
+
     __tablename__ = "esm_schema_history"
     __table_args__ = (Index("ix_esm_schema_history_namespace_id", "namespace", "id"),)
 
@@ -26,3 +28,6 @@ class SchemaHistory(Base):
     execution_time: Mapped[int | None]
     success: Mapped[bool | None]
     query_results: Mapped[str | None] = mapped_column(Text().with_variant(LONGTEXT(), "mysql", "mariadb"))
+
+
+HISTORY_TABLE: Table = Base.metadata.tables[SchemaHistory.__tablename__]

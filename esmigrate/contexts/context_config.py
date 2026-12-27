@@ -5,11 +5,18 @@ from json.decoder import JSONDecodeError
 from typing import Any, Self, cast
 from urllib.parse import urlsplit
 
+from platformdirs import user_config_dir
 from sqlalchemy import make_url
 from sqlalchemy.exc import ArgumentError
 
-from esmigrate.commons import DEFAULT_NAMESPACE, DEFAULT_PROFILE, local_config_file_path, user_config_file_path
-from esmigrate.commons.log_setup import DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_MAX_BYTES, LOG_ROTATIONS
+from esmigrate.commons import (
+    DEFAULT_LOG_BACKUP_COUNT,
+    DEFAULT_LOG_MAX_BYTES,
+    DEFAULT_NAMESPACE,
+    DEFAULT_PROFILE,
+    LOG_ROTATIONS,
+    appname,
+)
 from esmigrate.exceptions import (
     InvalidConfigurationError,
     UserProfileNotFoundError,
@@ -23,8 +30,12 @@ DEFAULT_SCHEMA_PATTERN = (
 )
 DEFAULT_SCHEMA_PATTERN_GROUPS = ("version", "sequence", "name", "extension")
 
+local_config_file_path = os.path.join(os.getcwd(), "config.json")
+user_config_file_path = os.path.join(user_config_dir(appname=appname), "config.json")
+
 
 def interpolate(value: Any, field: str) -> Any:
+    """Replace ${VAR} references in strings, also inside nested objects and lists"""
     if isinstance(value, str):
 
         def resolve(match: re.Match[str]) -> str:
@@ -42,6 +53,7 @@ def interpolate(value: Any, field: str) -> Any:
 
 
 def parse_timeout(value: object) -> float | None:
+    """Validate elastic_timeout as positive seconds, or None for no timeout"""
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
@@ -50,33 +62,36 @@ def parse_timeout(value: object) -> float | None:
 
 
 def parse_lock_timeout(value: object) -> float:
+    """Validate lock_timeout as non-negative seconds"""
     if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
         raise InvalidConfigurationError(f"lock_timeout must be a non-negative number of seconds, got {value!r}")
     return float(value)
 
 
 def parse_host(value: object) -> str:
+    """Validate elastic_host as an http or https URL with a host and no credentials"""
     if not isinstance(value, str):
         raise InvalidConfigurationError(f"elastic_host must be a string, got {value!r}")
     try:
         url = urlsplit(value)
         port = url.port
     except ValueError as err:
-        raise InvalidConfigurationError(f"elastic_host is not a valid URL: {value!r}, {err}") from err
+        raise InvalidConfigurationError(f"elastic_host must be a valid URL, got {value!r}: {err}") from err
     if url.scheme not in ("http", "https"):
         raise InvalidConfigurationError(f"elastic_host must use http or https, got {value!r}")
     if not url.hostname:
-        raise InvalidConfigurationError(f"elastic_host has no host name: {value!r}")
+        raise InvalidConfigurationError(f"elastic_host must include a host name, got {value!r}")
     if url.username is not None or url.password is not None:
         raise InvalidConfigurationError(
             "elastic_host must not contain credentials, use elastic_username/elastic_password"
         )
     if port == 0:
-        raise InvalidConfigurationError(f"elastic_host has an invalid port: {value!r}")
+        raise InvalidConfigurationError(f"elastic_host must have a valid port, got {value!r}")
     return value
 
 
 def optional_str(data: dict[str, Any], field: str) -> str | None:
+    """Return a string field of the profile, or None when it is missing or empty"""
     value = data.get(field)
     if value is not None and not isinstance(value, str):
         raise InvalidConfigurationError(f"{field} must be a string, got {value!r}")
@@ -84,6 +99,7 @@ def optional_str(data: dict[str, Any], field: str) -> str | None:
 
 
 def optional_file(data: dict[str, Any], field: str) -> str | None:
+    """Return a file path field of the profile, checking that the file exists"""
     path = optional_str(data, field)
     if path is not None and not os.path.isfile(path):
         raise InvalidConfigurationError(f"{field} file does not exist: {path}")
@@ -91,6 +107,7 @@ def optional_file(data: dict[str, Any], field: str) -> str | None:
 
 
 def parse_int(data: dict[str, Any], field: str, default: int, minimum: int) -> int:
+    """Return an integer field of the profile, with a default and a minimum"""
     value = data.get(field, default)
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise InvalidConfigurationError(f"{field} must be an integer of at least {minimum}, got {value!r}")
@@ -98,6 +115,7 @@ def parse_int(data: dict[str, Any], field: str, default: int, minimum: int) -> i
 
 
 def mask_db_url(db_url: str) -> str:
+    """Hide the password in a database URL, leaving an invalid URL unchanged"""
     try:
         return make_url(db_url).render_as_string(hide_password=True)
     except ArgumentError:
@@ -105,6 +123,7 @@ def mask_db_url(db_url: str) -> str:
 
 
 def parse_headers(value: object) -> dict[str, str]:
+    """Validate elastic_headers as an object of string values"""
     if not isinstance(value, dict):
         raise InvalidConfigurationError("elastic_headers must be an object of string values")
     headers = cast(dict[object, object], value)
@@ -114,6 +133,8 @@ def parse_headers(value: object) -> dict[str, str]:
 
 
 class ContextConfig:
+    """Settings of one profile, merged from every configuration file"""
+
     def __init__(self) -> None:
         self.es_host = "http://localhost:9200"
         self.es_timeout: float | None = 60.0
@@ -142,14 +163,13 @@ class ContextConfig:
         try:
             self.schema_regex = re.compile(self.schema_pattern)
         except re.error as err:
-            raise InvalidConfigurationError(f"Invalid SCHEMA_PATTERN: {err}") from err
-        missing_groups = DEFAULT_SCHEMA_PATTERN_GROUPS - self.schema_regex.groupindex.keys()
+            raise InvalidConfigurationError(f"SCHEMA_PATTERN is not a valid regular expression: {err}") from err
+        missing_groups = [group for group in DEFAULT_SCHEMA_PATTERN_GROUPS if group not in self.schema_regex.groupindex]
         if missing_groups:
-            raise InvalidConfigurationError(
-                f"missing required named groups: {', '.join(missing_groups)} in SCHEMA_PATTERN"
-            )
+            raise InvalidConfigurationError(f"SCHEMA_PATTERN is missing the named groups {', '.join(missing_groups)}")
 
     def load_for(self, profile: str = DEFAULT_PROFILE) -> Self:
+        """Load and validate the given profile from every configuration file"""
         profile = str(profile).strip()
         merged: dict[str, Any] = {}
         env_config_path = os.getenv("ESMIGRATE_CONFIG")
@@ -170,14 +190,15 @@ class ContextConfig:
                         break
 
         if self.profile is None:
-            raise UserProfileNotFoundError(f"Requested profile '{profile}' could not be loaded")
+            raise UserProfileNotFoundError(f"Profile {profile!r} not found in any configuration file")
         self._apply({field: interpolate(value, field) for field, value in merged.items()})
         if not self.schema_dir:
-            raise InvalidConfigurationError(f"schema_dir is required in profile '{profile}'")
+            raise InvalidConfigurationError(f"schema_dir is required in profile {profile!r}")
 
         return self
 
     def _apply(self, data: dict[str, Any]) -> None:
+        """Validate the merged profile fields and store them"""
         if "elastic_host" in data:
             self.es_host = parse_host(data["elastic_host"])
         if "elastic_headers" in data:
@@ -195,6 +216,7 @@ class ContextConfig:
         self._apply_logging(data)
 
     def _validate_schema_db(self) -> None:
+        """Reject a schema on SQLite and the PostgreSQL options parameter in schema_db"""
         try:
             url = make_url(self.schema_db)
         except ArgumentError:
@@ -204,10 +226,11 @@ class ContextConfig:
             raise InvalidConfigurationError("schema_db_schema is not supported for SQLite schema databases")
         if backend == "postgresql" and "options" in url.query:
             raise InvalidConfigurationError(
-                "schema_db URL options are not supported, set the PostgreSQL schema with schema_db_schema"
+                "schema_db must not set the PostgreSQL options parameter, use schema_db_schema"
             )
 
     def _apply_logging(self, data: dict[str, Any]) -> None:
+        """Validate and store the log file settings"""
         self.log_file = optional_str(data, "log_file")
         rotation = data.get("log_rotation", "size")
         if rotation not in LOG_ROTATIONS:
@@ -217,6 +240,7 @@ class ContextConfig:
         self.log_backup_count = parse_int(data, "log_backup_count", DEFAULT_LOG_BACKUP_COUNT, 0)
 
     def _apply_security(self, data: dict[str, Any]) -> None:
+        """Validate and store the authentication and TLS settings, rejecting conflicting ones"""
         self.es_username = optional_str(data, "elastic_username")
         self.es_password = optional_str(data, "elastic_password")
         self.es_api_key = optional_str(data, "elastic_api_key")
@@ -232,7 +256,9 @@ class ContextConfig:
         if (self.es_username is None) != (self.es_password is None):
             raise InvalidConfigurationError("elastic_username and elastic_password must be set together")
         if self.es_username is not None and self.es_api_key is not None:
-            raise InvalidConfigurationError("Use either elastic_username/elastic_password or elastic_api_key, not both")
+            raise InvalidConfigurationError(
+                "elastic_username/elastic_password and elastic_api_key cannot be used together"
+            )
         if (self.es_client_key or self.es_client_key_password) and not self.es_client_cert:
             raise InvalidConfigurationError(
                 "elastic_client_key and elastic_client_key_password need elastic_client_cert"
@@ -240,47 +266,50 @@ class ContextConfig:
         has_header_auth = any(key.lower() == "authorization" for key in self.headers)
         if has_header_auth and (self.es_username is not None or self.es_api_key is not None):
             raise InvalidConfigurationError(
-                "An Authorization header in elastic_headers conflicts with elastic auth fields"
+                "elastic_headers must not set Authorization when elastic_username or elastic_api_key is set"
             )
         if self.es_ca_certs and not self.es_verify_certs:
             raise InvalidConfigurationError("elastic_ca_certs has no effect when elastic_verify_certs is false")
 
     @property
     def schema_path(self) -> str:
+        """Configured schema directory, required once a profile is loaded"""
         if not self.schema_dir:
-            raise InvalidConfigurationError("schema_dir is not configured")
+            raise InvalidConfigurationError("schema_dir is required")
         return self.schema_dir
 
     def masked_headers(self) -> dict[str, str]:
+        """Return the headers with any Authorization value masked"""
         return {key: MASK if key.lower() == "authorization" else value for key, value in self.headers.items()}
 
     def __repr__(self) -> str:
         def secret(value: str | None) -> str | None:
             return MASK if value else None
 
+        fields: list[tuple[str, object]] = [
+            ("elastic_host", self.es_host),
+            ("elastic_headers", self.masked_headers()),
+            ("elastic_timeout", self.es_timeout),
+            ("elastic_username", self.es_username),
+            ("elastic_password", secret(self.es_password)),
+            ("elastic_api_key", secret(self.es_api_key)),
+            ("elastic_ca_certs", self.es_ca_certs),
+            ("elastic_verify_certs", self.es_verify_certs),
+            ("elastic_client_cert", self.es_client_cert),
+            ("elastic_client_key", self.es_client_key),
+            ("elastic_client_key_password", secret(self.es_client_key_password)),
+            ("schema_db", mask_db_url(self.schema_db)),
+            ("schema_db_schema", self.schema_db_schema),
+            ("lock_timeout", self.lock_timeout),
+            ("schema_dir", self.schema_dir),
+            ("schema_ext", self.schema_ext),
+            ("schema_namespace", self.schema_namespace),
+            ("log_file", self.log_file),
+            ("log_rotation", self.log_rotation),
+            ("log_max_bytes", self.log_max_bytes),
+            ("log_backup_count", self.log_backup_count),
+            ("SCHEMA_PATTERN", self.schema_pattern),
+        ]
         return (
-            "Configurations:\n"
-            + f"profile: {self.profile}\n"
-            + f"elastic_host: {self.es_host}\n"
-            + f"elastic_headers: {json.dumps(self.masked_headers())}\n"
-            + f"elastic_timeout: {self.es_timeout}\n"
-            + f"elastic_username: {self.es_username}\n"
-            + f"elastic_password: {secret(self.es_password)}\n"
-            + f"elastic_api_key: {secret(self.es_api_key)}\n"
-            + f"elastic_ca_certs: {self.es_ca_certs}\n"
-            + f"elastic_verify_certs: {self.es_verify_certs}\n"
-            + f"elastic_client_cert: {self.es_client_cert}\n"
-            + f"elastic_client_key: {self.es_client_key}\n"
-            + f"elastic_client_key_password: {secret(self.es_client_key_password)}\n"
-            + f"schema_version_db: {mask_db_url(self.schema_db)}\n"
-            + f"schema_version_db_schema: {self.schema_db_schema}\n"
-            + f"lock_timeout: {self.lock_timeout}\n"
-            + f"schema_file_directory: {self.schema_dir}\n"
-            + f"schema_file_extension: {self.schema_ext}\n"
-            + f"schema_namespace: {self.schema_namespace}\n"
-            + f"schema_filename_pattern: {self.schema_pattern}\n"
-            + f"log_file: {self.log_file}\n"
-            + f"log_rotation: {self.log_rotation}\n"
-            + f"log_max_bytes: {self.log_max_bytes}\n"
-            + f"log_backup_count: {self.log_backup_count}\n"
+            "\n".join([f"Profile {self.profile}:", *(f"  {key}: {json.dumps(value)}" for key, value in fields)]) + "\n"
         )

@@ -90,7 +90,7 @@ def test_script_parser_with_single_command(script_parser, parameter):
 @pytest.mark.parametrize("parameter", ["", "  \n\t\n  "], indirect=["parameter"])
 def test_script_parser_raises_invalid_command_script_for_empty_script(script_parser, parameter):
     """Test fails if get_commands does not raise a script error for empty scripts"""
-    with pytest.raises(InvalidCommandScriptError, match="does not contain any command"):
+    with pytest.raises(InvalidCommandScriptError, match="Script has no requests"):
         list(script_parser.get_commands(parameter))
 
 
@@ -119,7 +119,7 @@ def test_script_parser_emits_host_relative_paths(script_parser, parameter, expec
     indirect=["parameter"],
 )
 def test_script_parser_terminates_bodies_with_newline(script_parser, parameter):
-    """Test fails if request bodies are not newline-terminated as required by the elasticsearch bulk API"""
+    """Test fails if request bodies are not newline-terminated as required by the Elasticsearch bulk API"""
     body = next(script_parser.get_commands(parameter)).body
     assert body is not None
     assert body.endswith("}\n")

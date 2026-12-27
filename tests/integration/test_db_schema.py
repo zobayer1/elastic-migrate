@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from esmigrate.exceptions import Errors
-from esmigrate.internals import SCHEMA_VERSION_TABLE
+from esmigrate.internals import LEGACY_TABLE
 from tests.integration.conftest import run_statements
 from tests.integration.test_legacy_upgrade import V1_INSTALLED_ON, v1_table_ddl
 from tests.integration.test_migrations import CREATE_INDEX, INDEX_DOCUMENT, doc_count, write_schemas
@@ -42,13 +42,13 @@ def test_schemas_on_one_database_keep_separate_histories(esmigrate, profile, db_
         profile(schema_dir=str(schema_dir), schema_db_schema=schema)
         result = esmigrate("upgrade")
         assert result.exit_code == 0, result.output
-        assert "Processing schema create.esm" in result.output
+        assert "Applying migration 1.0 (V1_0__create.esm)" in result.output
     assert doc_count(es, f"{es_index}-{first}") == 1
     assert doc_count(es, f"{es_index}-{second}") == 0
     profile(schema_db_schema=first)
-    assert "latest version V1.1" in esmigrate("init").output
+    assert "Schema database already initialized at version 1.1" in esmigrate("init").output
     profile(schema_db_schema=second)
-    assert "latest version V1.0" in esmigrate("init").output
+    assert "Schema database already initialized at version 1.0" in esmigrate("init").output
 
 
 @SERVER_BACKENDS
@@ -57,7 +57,7 @@ def test_missing_schema_is_a_connection_error(esmigrate, profile):
     profile(schema_db_schema="esm_it_does_not_exist")
     result = esmigrate("init")
     assert result.exit_code == Errors.ERR_DB_CONNECTION_FAILED, result.output
-    assert "Database schema esm_it_does_not_exist does not exist" in result.output
+    assert "Database schema 'esm_it_does_not_exist' does not exist" in result.output
 
 
 @pytest.mark.parametrize("db_url", ["postgresql"], indirect=True)
@@ -73,8 +73,8 @@ def test_v1_table_in_schema_is_copied(esmigrate, profile, db_url, db_schema, tab
     assert esmigrate("upgrade").exit_code == Errors.ERR_DB_LEGACY_TABLE
     result = esmigrate("init")
     assert result.exit_code == 0, result.output
-    assert "latest version V1.0" in result.output
-    assert tables_in(db_schema) == ["esm_schema_history", "esm_schema_state", SCHEMA_VERSION_TABLE]
+    assert "Schema database initialized at version 1.0" in result.output
+    assert tables_in(db_schema) == ["esm_schema_history", "esm_schema_state", LEGACY_TABLE]
     assert tables_in("public") == []
 
 
@@ -91,5 +91,5 @@ def test_printed_sql_creates_tables_in_configured_schema(
     write_schemas(schema_dir, es_index, {"V1_0__create.esm": CREATE_INDEX})
     result = esmigrate("upgrade")
     assert result.exit_code == 0, result.output
-    assert "latest version V1.0" in esmigrate("init").output
+    assert "Schema database already initialized at version 1.0" in esmigrate("init").output
     assert tables_in(default_schema(db_url)) == []

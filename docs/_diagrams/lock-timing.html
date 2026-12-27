@@ -1,0 +1,106 @@
+<style>
+.lock-timing { --lt-a: #257de0; --lt-b: #f47230; --lt-ink: #191919; --lt-muted: #666666; --lt-grid: #e7e7e7; --lt-line: #666666; overflow-x: auto; margin: 1.5rem 0; }
+body[data-theme="dark"] .lock-timing { --lt-a: #338ced; --lt-b: #e76624; --lt-ink: #efefef; --lt-muted: #9c9c9c; --lt-grid: #303030; --lt-line: #9c9c9c; }
+@media (prefers-color-scheme: dark) { body:not([data-theme="light"]) .lock-timing { --lt-a: #338ced; --lt-b: #e76624; --lt-ink: #efefef; --lt-muted: #9c9c9c; --lt-grid: #303030; --lt-line: #9c9c9c; } }
+.lock-timing svg { display: block; width: 100%; min-width: 640px; font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; }
+.lock-timing text { fill: var(--lt-ink); }
+.lock-timing .title { font-size: 13px; font-weight: 600; }
+.lock-timing .tick, .lock-timing .muted { fill: var(--lt-muted); }
+.lock-timing .on { fill: #ffffff; pointer-events: none; }
+.lock-timing .grid { stroke: var(--lt-grid); }
+.lock-timing .a { fill: var(--lt-a); }
+.lock-timing .b { fill: var(--lt-b); }
+.lock-timing .wait { fill: var(--color-background-primary); stroke: var(--lt-line); stroke-dasharray: 4 3; }
+.lock-timing .frozen { fill: url(#lock-timing-hatch); stroke: var(--lt-a); }
+.lock-timing .hatch { stroke: var(--lt-a); stroke-opacity: 0.35; stroke-width: 3; }
+.lock-timing .beat { fill: #ffffff; }
+.lock-timing .key { stroke: var(--lt-a); stroke-width: 2; }
+</style>
+<div class="lock-timing">
+<svg viewBox="0 0 745 412" role="img" aria-labelledby="lock-timing-title lock-timing-desc">
+  <title id="lock-timing-title">Timing of the migration lock</title>
+  <desc id="lock-timing-desc">A normal run renews the lock every 30 seconds and hands it over when it ends. A killed process frees the lock at once. A frozen process loses it 120 seconds after its last heartbeat.</desc>
+  <defs>
+    <pattern id="lock-timing-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="8" class="hatch"/></pattern>
+  </defs>
+  <path d="M120 60V142M120 182V264M120 304V390" class="grid"/>
+  <text x="120" y="406" class="tick" text-anchor="middle">0</text>
+  <path d="M195 60V142M195 182V264M195 304V390" class="grid"/>
+  <text x="195" y="406" class="tick" text-anchor="middle">30</text>
+  <path d="M270 60V142M270 182V264M270 304V390" class="grid"/>
+  <text x="270" y="406" class="tick" text-anchor="middle">60</text>
+  <path d="M345 60V142M345 182V264M345 304V390" class="grid"/>
+  <text x="345" y="406" class="tick" text-anchor="middle">90</text>
+  <path d="M420 60V142M420 182V264M420 304V390" class="grid"/>
+  <text x="420" y="406" class="tick" text-anchor="middle">120</text>
+  <path d="M495 60V142M495 182V264M495 304V390" class="grid"/>
+  <text x="495" y="406" class="tick" text-anchor="middle">150</text>
+  <path d="M570 60V142M570 182V264M570 304V390" class="grid"/>
+  <text x="570" y="406" class="tick" text-anchor="middle">180</text>
+  <path d="M645 60V142M645 182V264M645 304V390" class="grid"/>
+  <text x="645" y="406" class="tick" text-anchor="middle">210</text>
+  <path d="M720 60V142M720 182V264M720 304V390" class="grid"/>
+  <text x="720" y="406" class="tick" text-anchor="middle">240 s</text>
+  <circle cx="126" cy="12" r="4" class="beat key"/>
+  <text x="136" y="16" class="tick">heartbeat, renews the lease</text>
+  <rect x="318" y="5" width="24" height="14" rx="4" class="wait"/>
+  <text x="348" y="16" class="tick">waiting for the lock</text>
+  <rect x="488" y="5" width="24" height="14" rx="4" class="frozen"/>
+  <text x="518" y="16" class="tick">frozen</text>
+  <text x="0" y="53" class="title">Normal run: the lock is kept for as long as run A needs it</text>
+  <text x="0" y="78" class="lane">Run A</text>
+  <rect x="120" y="64" width="375" height="20" rx="4" class="a"><title>Run A applies its scripts from 0 to 150 s</title></rect>
+  <text x="128" y="78" class="on">applies its scripts</text>
+  <text x="0" y="104" class="lane">Lock</text>
+  <rect x="120" y="90" width="375" height="20" rx="4" class="a"><title>Lock held by run A from 0 to 150 s</title></rect>
+  <text x="128" y="104" class="on">held by A</text>
+  <circle cx="195" cy="100" r="4" class="beat"><title>Heartbeat at 30 s</title></circle>
+  <circle cx="270" cy="100" r="4" class="beat"><title>Heartbeat at 60 s</title></circle>
+  <circle cx="345" cy="100" r="4" class="beat"><title>Heartbeat at 90 s</title></circle>
+  <circle cx="420" cy="100" r="4" class="beat"><title>Heartbeat at 120 s</title></circle>
+  <rect x="497" y="90" width="222.99999999999997" height="20" rx="4" class="b"><title>Lock held by run B from 150 s</title></rect>
+  <text x="505" y="104" class="on">held by B</text>
+  <circle cx="570" cy="100" r="4" class="beat"><title>Heartbeat at 180 s</title></circle>
+  <circle cx="645" cy="100" r="4" class="beat"><title>Heartbeat at 210 s</title></circle>
+  <text x="0" y="130" class="lane">Run B</text>
+  <rect x="307.5" y="116" width="185.49999999999997" height="20" rx="4" class="wait"><title>Run B waits from 75 to 150 s</title></rect>
+  <text x="315.5" y="130">waits</text>
+  <rect x="497" y="116" width="222.99999999999997" height="20" rx="4" class="b"><title>Run B runs from 150 s</title></rect>
+  <text x="505" y="130" class="on">runs</text>
+  <text x="0" y="175" class="title">Process killed: the lock is free at once</text>
+  <text x="0" y="200" class="lane">Run A</text>
+  <rect x="120" y="186" width="175" height="20" rx="4" class="a"><title>Run A applies its scripts until it is killed at 70 s</title></rect>
+  <text x="128" y="200" class="on">applies its scripts</text>
+  <text x="303" y="200">✕ killed</text>
+  <text x="0" y="226" class="lane">Lock</text>
+  <rect x="120" y="212" width="175" height="20" rx="4" class="a"><title>Lock held by run A from 0 to 70 s</title></rect>
+  <text x="128" y="226" class="on">held by A</text>
+  <circle cx="195" cy="222" r="4" class="beat"><title>Heartbeat at 30 s</title></circle>
+  <circle cx="270" cy="222" r="4" class="beat"><title>Heartbeat at 60 s</title></circle>
+  <text x="303" y="226" class="muted">free</text>
+  <rect x="370" y="212" width="10" height="20" rx="4" class="b"><title>Run B takes the lock at 100 s</title></rect>
+  <text x="0" y="252" class="lane">Run B</text>
+  <rect x="370" y="238" width="10" height="20" rx="4" class="b"><title>Run B starts at 100 s</title></rect>
+  <text x="388" y="252">takes the lock, exit 21: A's script is unfinished</text>
+  <text x="0" y="297" class="title">Process frozen: the lock is free when the lease ends</text>
+  <text x="0" y="322" class="lane">Run A</text>
+  <rect x="120" y="308" width="175" height="20" rx="4" class="a"><title>Run A applies its scripts until it freezes at 70 s</title></rect>
+  <text x="128" y="322" class="on">applies its scripts</text>
+  <rect x="297" y="308" width="320.99999999999994" height="20" rx="4" class="frozen"><title>Run A is frozen from 70 to 200 s</title></rect>
+  <text x="305" y="322">sends no heartbeat</text>
+  <rect x="620" y="308" width="25" height="20" rx="4" class="a"><title>Run A wakes up at 200 s and finishes the script in progress</title></rect>
+  <text x="653" y="322">exit 23</text>
+  <text x="0" y="348" class="lane">Lock</text>
+  <rect x="120" y="334" width="450" height="20" rx="4" class="a"><title>Lock held by run A until its lease ends at 180 s</title></rect>
+  <text x="128" y="348" class="on">held by A</text>
+  <circle cx="195" cy="344" r="4" class="beat"><title>Heartbeat at 30 s</title></circle>
+  <circle cx="270" cy="344" r="4" class="beat"><title>Heartbeat at 60 s</title></circle>
+  <text x="288" y="348" class="on">120 s lease after the last heartbeat</text>
+  <rect x="572" y="334" width="10" height="20" rx="4" class="b"><title>Run B takes the lock at 180 s</title></rect>
+  <text x="0" y="374" class="lane">Run B</text>
+  <rect x="395" y="360" width="172.99999999999997" height="20" rx="4" class="wait"><title>Run B waits from 110 to 180 s</title></rect>
+  <text x="403" y="374">waits</text>
+  <rect x="572" y="360" width="10" height="20" rx="4" class="b"><title>Run B takes the lock at 180 s</title></rect>
+  <text x="590" y="374">exit 21</text>
+</svg>
+</div>

@@ -2,10 +2,16 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
 import pytest
 
 from esmigrate.exceptions import Errors
+from esmigrate.internals import migration_lock
 from tests.integration.conftest import PROFILE
 from tests.integration.test_migrations import CREATE_INDEX, doc_count, versions, write_schemas
 
@@ -25,6 +31,67 @@ async def main():
 asyncio.run(main())
 """
 
+SHORT_LEASE_S = 3
+SHORT_HEARTBEAT_S = 1
+UPGRADE = "from esmigrate.cli import main; main()"
+SHORT_LEASE_UPGRADE = f"""
+from esmigrate.internals import migration_lock
+
+migration_lock.LOCK_LEASE_S = {SHORT_LEASE_S}
+migration_lock.LOCK_HEARTBEAT_S = {SHORT_HEARTBEAT_S}
+{UPGRADE}
+"""
+
+
+class GatedElasticsearch(ThreadingHTTPServer):
+    """Proxy that holds every request to Elasticsearch until the gate opens"""
+
+    daemon_threads = True
+
+    def __init__(self, es_url):
+        super().__init__(("127.0.0.1", 0), GatedRequest)
+        self.es_url = es_url
+        self.url = f"http://127.0.0.1:{self.server_port}"
+        self.requests = []
+        self.received = threading.Event()
+        self.gate = threading.Event()
+
+
+class GatedRequest(BaseHTTPRequestHandler):
+    def forward(self):
+        server = self.server
+        assert isinstance(server, GatedElasticsearch)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        server.requests.append(f"{self.command} {self.path}")
+        server.received.set()
+        server.gate.wait()
+        headers = {"Content-Type": self.headers.get("Content-Type", "application/json")}
+        response = httpx.request(self.command, f"{server.es_url}{self.path}", content=body, headers=headers, timeout=30)
+        with suppress(ConnectionError):
+            self.send_response(response.status_code)
+            self.send_header("Content-Type", response.headers["Content-Type"])
+            self.send_header("Content-Length", str(len(response.content)))
+            self.end_headers()
+            self.wfile.write(response.content)
+
+    do_PUT = do_POST = forward
+
+    def log_message(self, format, *args):
+        pass
+
+
+@pytest.fixture
+def gated_es(es_url, es_index):
+    """pytest fixture for an Elasticsearch that answers only after its gate opens"""
+    server = GatedElasticsearch(es_url)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    yield server
+    server.gate.set()
+    server.shutdown()
+    thread.join()
+    server.server_close()
+
 
 @pytest.fixture
 def isolated_env(tmp_path):
@@ -36,7 +103,7 @@ def isolated_env(tmp_path):
 
 @pytest.fixture
 def lock_holder(db_url, isolated_env):
-    """pytest fixture starting a separate process that holds the migration lock until released"""
+    """pytest fixture for a separate process that holds the migration lock until released"""
     processes = []
 
     def start():
@@ -68,15 +135,36 @@ def release(process):
     assert process.wait(timeout=30) == 0
 
 
-def start_upgrade(tmp_path, env):
+def start_upgrade(tmp_path, env, code=UPGRADE):
     return subprocess.Popen(
-        [sys.executable, "-c", "from esmigrate.cli import main; main()", "--profile", PROFILE, "upgrade"],
+        [sys.executable, "-c", code, "--profile", PROFILE, "upgrade"],
         cwd=tmp_path,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
+
+
+@pytest.fixture
+def interrupted_upgrade(profile, schema_dir, es_index, gated_es, tmp_path, isolated_env):
+    """pytest fixture for an upgrade process whose first of two scripts waits for Elasticsearch"""
+    write_schemas(schema_dir, es_index, {"V1_0__create.esm": CREATE_INDEX, "V1_1__document.esm": CREATE_DOCUMENT})
+    processes = []
+
+    def start(code=UPGRADE):
+        profile(elastic_host=gated_es.url)
+        process = start_upgrade(tmp_path, isolated_env, code)
+        processes.append(process)
+        assert gated_es.received.wait(timeout=30)
+        profile(lock_timeout=30)
+        return process
+
+    yield start
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
 
 
 def test_lock_held_by_another_process_blocks_upgrade(esmigrate, schema_dir, es, es_index, stored_rows, lock_holder):
@@ -118,6 +206,48 @@ def test_lock_of_killed_process_does_not_block(esmigrate, schema_dir, es, es_ind
     holder.wait()
     result = esmigrate("upgrade")
     assert result.exit_code == 0, result.output
+
+
+def test_killed_upgrade_frees_the_lock_before_its_lease_ends(esmigrate, stored_rows, interrupted_upgrade):
+    """Test fails if the lock of an upgrade killed during a script is held until the lease ends"""
+    process = interrupted_upgrade()
+    process.send_signal(signal.SIGKILL)
+    process.wait()
+    result = esmigrate("upgrade")
+    assert result.exit_code == Errors.ERR_DB_IN_ERROR_STATE, result.output
+    assert "Version 1.0 was interrupted" in result.output
+    assert versions(stored_rows()) == [("1.0", None)]
+
+
+def test_frozen_upgrade_loses_the_lock_and_stops(
+    esmigrate, profile, es, es_index, stored_rows, gated_es, interrupted_upgrade, monkeypatch
+):
+    """Test fails if a live upgrade loses the lock, a frozen one keeps it, or it starts a script after waking up"""
+    monkeypatch.setattr(migration_lock, "LOCK_LEASE_S", SHORT_LEASE_S)
+    process = interrupted_upgrade(SHORT_LEASE_UPGRADE)
+    time.sleep(2 * SHORT_LEASE_S)
+    profile(lock_timeout=0)
+    result = esmigrate("upgrade")
+    assert result.exit_code == Errors.ERR_DB_LOCKED, result.output
+
+    process.send_signal(signal.SIGSTOP)
+    profile(lock_timeout=30)
+    result = esmigrate("upgrade")
+    assert result.exit_code == Errors.ERR_DB_IN_ERROR_STATE, result.output
+    assert "Version 1.0 was interrupted" in result.output
+
+    process.send_signal(signal.SIGCONT)
+    gated_es.gate.set()
+    output = process.communicate(timeout=30)[0]
+    assert process.returncode == Errors.ERR_DB_LOCKED, output
+    assert "Migration lock was lost" in output
+    assert versions(stored_rows()) == [("1.0", True)]
+    assert gated_es.requests == [f"PUT /{es_index}"]
+
+    result = esmigrate("upgrade")
+    assert result.exit_code == 0, result.output
+    assert versions(stored_rows()) == [("1.0", True), ("1.1", True)]
+    assert doc_count(es, es_index) == 1
 
 
 def test_audit_log_records_lock(esmigrate, profile, schema_dir, es_index, tmp_path):

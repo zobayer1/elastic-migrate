@@ -23,7 +23,7 @@ ES_HOST = "http://es.example.com:9200"
 
 @pytest.fixture
 def context():
-    """pytest fixture for providing a context pointing to a fake elasticsearch host"""
+    """pytest fixture for providing a context pointing to a fake Elasticsearch host"""
     ctx = ContextConfig()
     ctx.es_host = ES_HOST
     ctx.headers = {"X-Profile": "test"}
@@ -134,7 +134,7 @@ def ca():
 
 @pytest.fixture
 def certs(tmp_path, ca):
-    """pytest fixture writing CA, client chain, separate cert/key and an encrypted key to files"""
+    """pytest fixture for writing a CA, a client chain, a separate cert/key pair and an encrypted key to files"""
     client = ca.issue_cert("migrator.example.com")
     paths = {name: tmp_path / name for name in ("ca.pem", "chain.pem", "cert.pem", "key.pem", "encrypted.pem")}
     ca.cert_pem.write_to_path(str(paths["ca.pem"]))
@@ -236,7 +236,10 @@ async def test_http_handler_reports_tls_errors(http_handler, mocker):
     error = httpx.ConnectError("handshake failed")
     error.__cause__ = ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get local issuer")
     mocker.patch.object(http_handler._client, "request", side_effect=error)
-    with pytest.raises(ElasticsearchConnError, match=r"TLS error: .*certificate verify failed.*elastic_ca_certs"):
+    with pytest.raises(
+        ElasticsearchConnError,
+        match=r"Cannot establish a TLS connection: .*certificate verify failed.*elastic_ca_certs",
+    ):
         await http_handler.make_requests(Command("GET", "/twitter"))
 
 
@@ -251,7 +254,7 @@ async def test_http_handler_reports_raw_ssl_errors(http_handler, mocker):
     """Test fails if a TLS 1.3 alert raised as a bare ssl.SSLError after the handshake escapes unwrapped"""
     error = ssl.SSLError(1, "[SSL: TLSV13_ALERT_CERTIFICATE_REQUIRED] tlsv13 alert certificate required")
     mocker.patch.object(http_handler._client, "request", side_effect=error)
-    with pytest.raises(ElasticsearchConnError, match=r"TLS error: .*certificate required"):
+    with pytest.raises(ElasticsearchConnError, match=r"Cannot establish a TLS connection: .*certificate required"):
         await http_handler.make_requests(Command("GET", "/twitter"))
 
 
@@ -296,6 +299,6 @@ async def test_http_handler_marks_wrapped_tls_errors(http_handler, mocker, error
     """Test fails if a TLS cause is not reported as a TLS error with the right never-reached flag"""
     error.__cause__ = cause
     mocker.patch.object(http_handler._client, "request", side_effect=error)
-    with pytest.raises(ElasticsearchConnError, match="TLS error") as raised:
+    with pytest.raises(ElasticsearchConnError, match="Cannot establish a TLS connection") as raised:
         await http_handler.make_requests(Command("GET", "/twitter"))
     assert raised.value.never_reached is never_reached

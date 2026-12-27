@@ -60,7 +60,10 @@ def test_process_exits_when_schema_dir_is_missing(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("pattern", "message"),
-    [("(", "Invalid SCHEMA_PATTERN"), ("V(?P<version>\\d+)", "missing required named groups")],
+    [
+        ("(", "SCHEMA_PATTERN is not a valid regular expression"),
+        ("V(?P<version>\\d+)", "SCHEMA_PATTERN is missing the named groups"),
+    ],
 )
 def test_process_exit_status_matches_unusable_schema_pattern(tmp_path, monkeypatch, pattern, message):
     """Test fails if an unusable SCHEMA_PATTERN does not exit with Errors.ERR_INVALID_CONFIGURATION"""
@@ -95,6 +98,6 @@ def test_error_list_returns_only_the_title_without_errors():
 
 
 def test_connection_error_assumes_the_request_may_have_been_processed():
-    """Test fails if a connection error is marked as never reaching elasticsearch unless the handler says so"""
+    """Test fails if a connection error is marked as never reaching Elasticsearch unless the handler says so"""
     assert ElasticsearchConnError("ReadTimeout: slow").never_reached is False
     assert ElasticsearchConnError("ConnectError: refused", never_reached=True).never_reached is True

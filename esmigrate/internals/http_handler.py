@@ -6,7 +6,7 @@ from typing import Self
 
 import httpx
 
-from esmigrate.commons import Command, http_verbs
+from esmigrate.commons import Command, http_verbs, http_verbs_text
 from esmigrate.contexts import ContextConfig
 from esmigrate.exceptions import (
     ContextObjectNotSetError,
@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 
 
 def build_ssl_context(ctx: ContextConfig) -> ssl.SSLContext:
+    """Build the TLS context from the certificates of the profile"""
     try:
         context = ssl.create_default_context(cafile=ctx.es_ca_certs)
         if not ctx.es_verify_certs:
@@ -33,12 +34,14 @@ def build_ssl_context(ctx: ContextConfig) -> ssl.SSLContext:
 
 
 def request_never_reached(err: Exception, tls_error: ssl.SSLError | None) -> bool:
+    """Tell whether a failed request cannot have reached Elasticsearch"""
     if isinstance(err, (httpx.ConnectError, httpx.ConnectTimeout)):
         return True
     return tls_error is not None and "ALERT" in str(tls_error) and "CERTIFICATE" in str(tls_error)
 
 
 def find_tls_error(err: BaseException) -> ssl.SSLError | None:
+    """Find a TLS error among the causes of an exception"""
     seen: set[int] = set()
     current: BaseException | None = err
     while current is not None and id(current) not in seen:
@@ -50,6 +53,8 @@ def find_tls_error(err: BaseException) -> ssl.SSLError | None:
 
 
 class HTTPHandler:
+    """HTTP client that sends script requests to Elasticsearch"""
+
     def __init__(self, ctx: ContextConfig) -> None:
         self._ctx = ctx
         self._client: httpx.AsyncClient | None = None
@@ -81,11 +86,12 @@ class HTTPHandler:
             self._client = None
 
     async def make_requests(self, command: Command) -> httpx.Response:
+        """Send one request and return its response, raising on HTTP and transport errors"""
         if self._client is None:
             raise ContextObjectNotSetError("HTTP client is not open, use `async with HTTPHandler(ctx)`")
 
         if command.verb not in http_verbs:
-            raise InvalidCommandVerbError(f"Unexpected verb found: {command.verb}")
+            raise InvalidCommandVerbError(f"Unsupported verb {command.verb!r}, use {http_verbs_text}")
 
         sent = len(command.body.encode()) if command.body else 0
         started = time.perf_counter()
@@ -106,7 +112,8 @@ class HTTPHandler:
             never_reached = request_never_reached(err, tls_error)
             if tls_error is not None:
                 message = (
-                    f"TLS error: {tls_error}, check elastic_ca_certs, elastic_verify_certs and client certificates"
+                    f"Cannot establish a TLS connection: {tls_error}, "
+                    "check elastic_ca_certs, elastic_verify_certs and the client certificates"
                 )
                 raise ElasticsearchConnError(message, never_reached) from err
             raise ElasticsearchConnError(f"{type(err).__name__}: {err}", never_reached) from err

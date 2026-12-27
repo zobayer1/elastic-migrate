@@ -1,38 +1,16 @@
+from dataclasses import dataclass, field
+
+JSON_HEADER = {"Content-Type": "application/json"}
+NDJSON_HEADER = {"Content-Type": "application/x-ndjson"}
+http_verbs = ["GET", "PUT", "POST", "DELETE"]
+http_verbs_text = f"{', '.join(http_verbs[:-1])} or {http_verbs[-1]}"
+
+
+@dataclass
 class Command:
-    def __init__(self, verb: str, path: str, body: str | None = None, head: dict[str, str] | None = None) -> None:
-        self.verb = verb
-        self.path = path
-        self.body = body
-        self.head = head if head else {}
+    """One Elasticsearch request parsed from a migration script"""
 
-    @property
-    def verb(self) -> str:
-        return self._verb
-
-    @verb.setter
-    def verb(self, value: str) -> None:
-        self._verb = value
-
-    @property
-    def path(self) -> str:
-        return self._path
-
-    @path.setter
-    def path(self, value: str) -> None:
-        self._path = value
-
-    @property
-    def body(self) -> str | None:
-        return self._body
-
-    @body.setter
-    def body(self, value: str | None) -> None:
-        self._body = value
-
-    @property
-    def head(self) -> dict[str, str]:
-        return self._head
-
-    @head.setter
-    def head(self, value: dict[str, str]) -> None:
-        self._head = value
+    verb: str
+    path: str
+    body: str | None = None
+    head: dict[str, str] = field(default_factory=dict[str, str])

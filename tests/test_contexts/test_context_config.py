@@ -2,9 +2,8 @@ import json
 
 import pytest
 
-from esmigrate.commons import local_config_file_path, user_config_file_path
-from esmigrate.contexts import ContextConfig
-from esmigrate.contexts.context_config import mask_db_url
+from esmigrate.contexts import ContextConfig, mask_db_url
+from esmigrate.contexts.context_config import local_config_file_path, user_config_file_path
 from esmigrate.exceptions import (
     InvalidConfigurationError,
     UserProfileNotFoundError,
@@ -23,28 +22,27 @@ def write_profile(fs, **fields):
 def test_context_fails_with_invalid_schema_pattern_regex(monkeypatch, pattern):
     """Test fails if an invalid regular expression in SCHEMA_PATTERN is not a configuration error"""
     monkeypatch.setenv("SCHEMA_PATTERN", pattern)
-    with pytest.raises(InvalidConfigurationError, match="Invalid SCHEMA_PATTERN"):
+    with pytest.raises(InvalidConfigurationError, match="SCHEMA_PATTERN is not a valid regular expression"):
         ContextConfig()
 
 
 @pytest.mark.parametrize(
     ("pattern", "missing"),
     [
-        (r"V\d+_(?P<sequence>\d+)__(?P<name>\w+)\.(?P<extension>\w+)", {"version"}),
-        (r"V(?P<version>\d+)_\d+__(?P<name>\w+)\.(?P<extension>\w+)", {"sequence"}),
-        (r"V(?P<version>\d+)_(?P<sequence>\d+)__\w+\.(?P<extension>\w+)", {"name"}),
-        (r"V(?P<version>\d+)_(?P<sequence>\d+)__(?P<name>\w+)\.\w+", {"extension"}),
-        ("some illegal pattern", {"version", "sequence", "name", "extension"}),
-        (r"(?x)V(?P<version>\d+) # (?P<sequence>) (?P<name>) (?P<extension>)", {"sequence", "name", "extension"}),
+        (r"V\d+_(?P<sequence>\d+)__(?P<name>\w+)\.(?P<extension>\w+)", "version"),
+        (r"V(?P<version>\d+)_\d+__(?P<name>\w+)\.(?P<extension>\w+)", "sequence"),
+        (r"V(?P<version>\d+)_(?P<sequence>\d+)__\w+\.(?P<extension>\w+)", "name"),
+        (r"V(?P<version>\d+)_(?P<sequence>\d+)__(?P<name>\w+)\.\w+", "extension"),
+        ("some illegal pattern", "version, sequence, name, extension"),
+        (r"(?x)V(?P<version>\d+) # (?P<sequence>) (?P<name>) (?P<extension>)", "sequence, name, extension"),
     ],
 )
 def test_context_fails_when_schema_pattern_misses_required_groups(monkeypatch, pattern, missing):
-    """Test fails if a pattern without a required named group is accepted or any missing group goes unnamed"""
+    """Test fails if a pattern missing a required named group is accepted or the groups are not listed in order"""
     monkeypatch.setenv("SCHEMA_PATTERN", pattern)
     with pytest.raises(InvalidConfigurationError) as err:
         ContextConfig()
-    reported = str(err.value).removeprefix("missing required named groups: ").removesuffix(" in SCHEMA_PATTERN")
-    assert set(reported.split(", ")) == missing
+    assert str(err.value) == f"SCHEMA_PATTERN is missing the named groups {missing}"
 
 
 @pytest.mark.parametrize(
@@ -112,7 +110,7 @@ def test_context_defaults_schema_namespace():
     """Test fails if a new context does not use the default schema namespace"""
     context = ContextConfig()
     assert context.schema_namespace == "default"
-    assert "schema_namespace: default" in repr(context)
+    assert 'schema_namespace: "default"' in repr(context)
 
 
 def test_context_loads_schema_namespace(fs):
@@ -122,7 +120,7 @@ def test_context_loads_schema_namespace(fs):
 
 
 def test_context_defaults_elastic_timeout():
-    """Test fails if the default elasticsearch timeout is not 60 seconds"""
+    """Test fails if the default Elasticsearch timeout is not 60 seconds"""
     context = ContextConfig()
     assert context.es_timeout == 60.0
     assert "elastic_timeout: 60.0" in repr(context)
@@ -165,7 +163,7 @@ def test_context_requires_schema_dir(fs, profile_data):
 
 def test_context_schema_path_requires_schema_dir():
     """Test fails if schema_path silently falls back when schema_dir is unset"""
-    with pytest.raises(InvalidConfigurationError, match="schema_dir is not configured"):
+    with pytest.raises(InvalidConfigurationError, match="schema_dir is required"):
         _ = ContextConfig().schema_path
 
 
@@ -192,9 +190,9 @@ def test_context_accepts_valid_hosts(fs, host):
     [
         ("localhost:9200", "http or https"),
         ("ftp://es.example.com", "http or https"),
-        ("https://", "no host name"),
-        ("https://es.example.com:99999", "not a valid URL"),
-        ("https://es.example.com:0", "invalid port"),
+        ("https://", "must include a host name"),
+        ("https://es.example.com:99999", "must be a valid URL"),
+        ("https://es.example.com:0", "must have a valid port"),
         ("https://elastic:secret@es.example.com", "must not contain credentials"),
         (9200, "must be a string"),
     ],
@@ -276,7 +274,7 @@ def test_context_allows_disabled_certificate_verification(fs):
     [
         ({"elastic_username": "migrator"}, "must be set together"),
         ({"elastic_password": "pw"}, "must be set together"),
-        ({"elastic_username": "u", "elastic_password": "p", "elastic_api_key": "k"}, "not both"),
+        ({"elastic_username": "u", "elastic_password": "p", "elastic_api_key": "k"}, "cannot be used together"),
         ({"elastic_client_key": "/certs/client.key"}, "need elastic_client_cert"),
         ({"elastic_client_key_password": "pw"}, "need elastic_client_cert"),
         ({"elastic_ca_certs": "/certs/missing.pem"}, "file does not exist"),
@@ -314,18 +312,18 @@ def test_context_masks_secrets(fs):
     texts = repr(ContextConfig().load_for("test")) + repr(ContextConfig().load_for("headers"))
     for secret in ("api-key-value", "key-password-value", "dXNlcjpwYXNz"):
         assert secret not in texts
-    assert "elastic_api_key: ****" in texts
-    assert "elastic_client_key_password: ****" in texts
+    assert 'elastic_api_key: "****"' in texts
+    assert 'elastic_client_key_password: "****"' in texts
     assert '"Authorization": "****"' in texts
     assert '"X-Tenant": "gov"' in texts
-    assert "elastic_password: None" in texts
+    assert "elastic_password: null" in texts
 
 
 @pytest.mark.parametrize("auth", [{"elastic_api_key": "k"}, {"elastic_username": "u", "elastic_password": "p"}])
 def test_context_rejects_authorization_header_with_auth_fields(fs, auth):
     """Test fails if an Authorization header is combined with elastic auth fields"""
     write_profile(fs, schema_dir="s", elastic_headers={"authorization": "Basic x"}, **auth)
-    with pytest.raises(InvalidConfigurationError, match="conflicts with elastic auth fields"):
+    with pytest.raises(InvalidConfigurationError, match="must not set Authorization"):
         ContextConfig().load_for("test")
 
 
@@ -403,7 +401,7 @@ def test_context_repr_masks_database_password(fs):
     write_profile(fs, schema_dir="s", schema_db="postgresql://migrator:s3cr3t@db/esmigrate")
     text = repr(ContextConfig().load_for("test"))
     assert "s3cr3t" not in text
-    assert "schema_version_db: postgresql://migrator:***@db/esmigrate" in text
+    assert 'schema_db: "postgresql://migrator:***@db/esmigrate"' in text
 
 
 def test_context_loads_schema_db_schema(fs, monkeypatch):
@@ -412,14 +410,17 @@ def test_context_loads_schema_db_schema(fs, monkeypatch):
     write_profile(fs, schema_dir="s", schema_db="postgresql://u@db/app", schema_db_schema="${TENANT_SCHEMA}")
     context = ContextConfig().load_for("test")
     assert context.schema_db_schema == "billing"
-    assert "schema_version_db_schema: billing" in repr(context)
+    assert 'schema_db_schema: "billing"' in repr(context)
 
 
 @pytest.mark.parametrize(
     ("fields", "message"),
     [
         ({"schema_db": "sqlite:///x.db", "schema_db_schema": "app"}, "not supported for SQLite"),
-        ({"schema_db": "postgresql://u@db/app?options=-csearch_path%3Dapp"}, "set the PostgreSQL schema with"),
+        (
+            {"schema_db": "postgresql://u@db/app?options=-csearch_path%3Dapp"},
+            "must not set the PostgreSQL options parameter",
+        ),
         ({"schema_db_schema": 5}, "schema_db_schema must be a string"),
     ],
 )
@@ -466,4 +467,4 @@ def test_context_defaults_schema_extension_to_esm():
     """Test fails if the default schema file extension is not .esm"""
     context = ContextConfig()
     assert context.schema_ext == ".esm"
-    assert "schema_file_extension: .esm" in repr(context)
+    assert 'schema_ext: ".esm"' in repr(context)
