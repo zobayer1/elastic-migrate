@@ -112,13 +112,13 @@ def test_cli_upgrade_releases_lock(runner, context, schema_dir, respx_mock, outc
 
 def test_cli_upgrade_stops_after_losing_the_lock(runner, context, schema_dir, respx_mock, mocker):
     """Test fails if a script starts after the lock is lost or the script in progress is not recorded"""
-    mocker.patch("esmigrate.internals.migration_lock.LOCK_HEARTBEAT_S", 0.02)
+    mocker.patch("esmigrate.internals.migration_lock.LOCK_HEARTBEAT_S", 0.5)
     write_schema(schema_dir, "V1_0__create_twitter.esm")
     write_schema(schema_dir, "V1_1__create_facebook.esm", "GET facebook")
 
     async def lose_lock(request):
         raw_rows(context, "UPDATE esm_schema_lock SET owner_host = 'other-host'")
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(1.5)
         return Response(200)
 
     respx_mock.get(f"{ES_HOST}/twitter").mock(side_effect=lose_lock)

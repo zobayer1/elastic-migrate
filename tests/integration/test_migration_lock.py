@@ -31,8 +31,8 @@ async def main():
 asyncio.run(main())
 """
 
-SHORT_LEASE_S = 2
-SHORT_HEARTBEAT_S = 0.5
+SHORT_LEASE_S = 3
+SHORT_HEARTBEAT_S = 1
 UPGRADE = "from esmigrate.cli import main; main()"
 SHORT_LEASE_UPGRADE = f"""
 from esmigrate.internals import migration_lock

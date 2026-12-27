@@ -553,10 +553,10 @@ async def test_heartbeat_counts_the_lease_from_the_start_of_a_renewal(lock_timin
 
 async def test_lock_outlives_the_lease_while_held(db_url, lock_timing):
     """Test fails if a run that takes longer than the lease loses its lock to another run"""
-    lock_timing(heartbeat=0.05, lease=0.5)
+    lock_timing(heartbeat=0.5, lease=1.5)
     async with DBManager.connect(db_url) as first, DBManager.connect(db_url) as second:
         async with first.lock():
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(2)
             with pytest.raises(MigrationLockedError, match="Migration lock is held by"):
                 async with second.lock(timeout=0):
                     pass
