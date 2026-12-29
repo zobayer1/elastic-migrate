@@ -67,7 +67,7 @@ def test_cli_does_not_warn_when_certificates_are_verified(runner, context):
     assert "WARNING" not in invoke(runner, "config").output
 
 
-@pytest.mark.parametrize("command", [["upgrade"], ["rollback"], ["reset"]])
+@pytest.mark.parametrize("command", [["upgrade"], ["rollback"], ["reset"], ["status"]])
 @pytest.mark.parametrize(("create", "layout"), [(create_legacy_table, "V1"), (create_v2_table, "V2")])
 def test_cli_commands_refuse_old_tables(runner, context, command, create, layout):
     """Test fails if commands other than init run against a v1 or v2 table"""
@@ -80,7 +80,7 @@ def test_cli_commands_refuse_old_tables(runner, context, command, create, layout
     assert f"Schema tables use the {layout} layout, run `esmigrate init` to upgrade" in result.output
 
 
-@pytest.mark.parametrize("command", [["upgrade"], ["rollback"], ["reset"]])
+@pytest.mark.parametrize("command", [["upgrade"], ["rollback"], ["reset"], ["status"]])
 def test_cli_commands_fail_with_db_connection_error(runner, context, command):
     """Test fails if commands do not report an invalid database URL"""
     context.schema_db = "oracle://user@host/db"

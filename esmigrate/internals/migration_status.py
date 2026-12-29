@@ -43,6 +43,17 @@ class VersionStatus:
     script: str | None
 
 
+def current_version(recorded: Iterable[RecordedVersion]) -> MigVersion | None:
+    """Return the last applied version, if any"""
+    latest_applied = max(
+        (row for row in recorded if row.success is True),
+        key=lambda row: row.installed_rank or 0,
+        default=None,
+    )
+
+    return latest_applied.version if latest_applied is not None else None
+
+
 def version_statuses(
     migrations: Iterable[Migration], recorded: Iterable[RecordedVersion], running: bool
 ) -> list[VersionStatus]:
@@ -50,12 +61,7 @@ def version_statuses(
     files = {migration.version: migration for migration in migrations}
     rows = {row.version: row for row in recorded}
 
-    latest_applied = max(
-        (row for row in rows.values() if row.success is True),
-        key=lambda row: row.installed_rank or 0,
-        default=None,
-    )
-    current = latest_applied.version if latest_applied is not None else MigVersion(0, 0)
+    current = current_version(rows.values()) or MigVersion(0, 0)
 
     statuses: list[VersionStatus] = []
     for version in sorted(files.keys() | rows.keys()):

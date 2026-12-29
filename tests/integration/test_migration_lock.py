@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from contextlib import suppress
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -290,6 +291,44 @@ def test_state_tells_a_running_upgrade_from_an_interrupted_one(db_url, interrupt
     process.send_signal(signal.SIGKILL)
     process.wait()
     assert asyncio.run(read(ended=True)) == [("1.0", "interrupted", "up")]
+
+
+def test_status_follows_an_upgrade_in_another_process(esmigrate, db_url, interrupted_upgrade):
+    """Test fails if the status command misreports a live or killed upgrade, or waits for its lock"""
+
+    async def wait_for_release():
+        async with DBManager.connect(db_url) as db:
+            await wait_until_unlocked(db)
+
+    process = interrupted_upgrade()
+    result = esmigrate("status")
+    assert result.exit_code == 0, result.output
+    assert "1.0      running (up)" in result.stdout
+    assert "1.1      pending" in result.stdout
+    assert result.stdout.endswith("Current version: 0, 1.0 is running (up)\n")
+
+    process.send_signal(signal.SIGKILL)
+    process.wait()
+    asyncio.run(wait_for_release())
+    result = esmigrate("status")
+    assert result.exit_code == 0, result.output
+    assert "1.0      interrupted (up)" in result.stdout
+    assert "Current version: 0, blocked by 1.0 (interrupted up)." in result.stdout
+
+
+def test_status_after_an_upgrade(esmigrate, schema_dir, es, es_index):
+    """Test fails if applied versions or their dates are not read back from a real database"""
+    write_schemas(schema_dir, es_index, {"V1_0__create.esm": CREATE_INDEX, "V1_1__document.esm": CREATE_DOCUMENT})
+    started = datetime.now(UTC).replace(microsecond=0)
+    assert esmigrate("upgrade").exit_code == 0
+    result = esmigrate("status")
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert [line.split()[:3] for line in lines[1:3]] == [["1.0", "applied", "no"], ["1.1", "applied", "no"]]
+    assert lines[-1] == "Current version: 1.1"
+    for line in lines[1:3]:
+        installed_on = datetime.strptime(" ".join(line.split()[3:5]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        assert started <= installed_on <= datetime.now(UTC)
 
 
 def test_audit_log_records_lock(esmigrate, profile, schema_dir, es_index, tmp_path):

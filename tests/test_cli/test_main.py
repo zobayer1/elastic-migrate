@@ -137,7 +137,7 @@ def test_cli_reports_unwritable_log_file(runner, context, tmp_path, source):
     assert "Cannot open log file" in result.output
 
 
-@pytest.mark.parametrize("command", ["init", "config", "upgrade", "rollback", "reset", "unlock"])
+@pytest.mark.parametrize("command", ["init", "config", "upgrade", "rollback", "reset", "status", "unlock"])
 def test_cli_subcommand_help_works_without_profile(runner, command):
     """Test fails if `esmigrate <command> --help` needs a loadable profile"""
     result = runner.invoke(cli.main, ["--profile", "no-such-profile", command, "--help"])

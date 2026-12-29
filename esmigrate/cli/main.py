@@ -13,6 +13,7 @@ from esmigrate.cli.config import config
 from esmigrate.cli.init import init
 from esmigrate.cli.reset import reset
 from esmigrate.cli.rollback import rollback
+from esmigrate.cli.status import status
 from esmigrate.cli.unlock import unlock
 from esmigrate.cli.upgrade import upgrade
 from esmigrate.commons import (
@@ -73,5 +74,6 @@ main.add_command(config)
 main.add_command(init)
 main.add_command(reset)
 main.add_command(rollback)
+main.add_command(status)
 main.add_command(unlock)
 main.add_command(upgrade)

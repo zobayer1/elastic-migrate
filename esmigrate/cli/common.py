@@ -17,6 +17,8 @@ from esmigrate.exceptions import (
     Errors,
     InvalidConfigurationError,
     InvalidDBConnectionError,
+    InvalidSchemaFileError,
+    InvalidSchemaPatternError,
     InvalidSchemaTableError,
     LegacySchemaTableError,
     MigrationLockedError,
@@ -40,6 +42,12 @@ DB_ERRORS: dict[type[Exception], Errors] = {
     LegacySchemaTableError: Errors.ERR_DB_LEGACY_TABLE,
     MigrationLockedError: Errors.ERR_DB_LOCKED,
     SchemaVersionSqlDbError: Errors.ERR_DB_IN_ERROR_STATE,
+}
+
+SCHEMA_ERRORS: dict[type[Exception], Errors] = {
+    InvalidSchemaFileError: Errors.ERR_INVALID_SCHEMA_FILE,
+    InvalidSchemaPatternError: Errors.ERR_INVALID_SCHEMA_FILE,
+    NotADirectoryError: Errors.ERR_INVALID_SCHEMA_DIRECTORY,
 }
 
 

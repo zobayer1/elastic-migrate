@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import pytest
 
 from esmigrate.commons import Direction, MigVersion
-from esmigrate.internals import State, VersionStatus, version_statuses
+from esmigrate.internals import State, VersionStatus, current_version, version_statuses
 from esmigrate.internals.migration_status import RecordedVersion
 from tests.test_internals.db_helpers import migration
 
@@ -147,3 +147,22 @@ def test_current_version_is_the_last_installed_one():
         ("2.5", "pending"),
         ("3.0", "missing"),
     ]
+
+
+@pytest.mark.parametrize("rows", [[], [recorded(success=False)], [recorded(success=None)]])
+def test_current_version_without_an_applied_one(rows):
+    """Test fails if an empty database or an unresolved version gives a current version"""
+    assert current_version(rows) is None
+
+
+def test_current_version_ignores_unresolved_versions_and_row_order():
+    """Test fails if the current version is not the last installed one that succeeded"""
+    rows = [recorded("1.10", rank=2), recorded("1.9", rank=1), recorded("2.0", False, rank=3)]
+    assert current_version(rows) == MigVersion(1, 10)
+
+
+def test_version_statuses_accepts_generators():
+    """Test fails if an input that can only be read once loses the current version"""
+    migrations = [migration("1.0"), migration("1.5"), migration("2.0")]
+    rows = [recorded("1.0", rank=1), recorded("2.0", rank=2)]
+    assert version_statuses(iter(migrations), iter(rows), False) == version_statuses(migrations, rows, False)

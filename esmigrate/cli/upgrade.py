@@ -2,7 +2,7 @@ import logging
 
 import click
 
-from esmigrate.cli.common import DB_ERRORS, connect_db, fail, help_option, hold_lock, pass_config, run
+from esmigrate.cli.common import DB_ERRORS, SCHEMA_ERRORS, connect_db, fail, help_option, hold_lock, pass_config, run
 from esmigrate.cli.execution import apply_schema, parse_scripts
 from esmigrate.commons import Direction, MigVersion
 from esmigrate.contexts import ContextConfig
@@ -10,8 +10,6 @@ from esmigrate.exceptions import (
     Errors,
     InvalidCommandScriptError,
     InvalidConfigurationError,
-    InvalidSchemaFileError,
-    InvalidSchemaPatternError,
     SchemaVersionSqlDbError,
     error_list,
 )
@@ -59,10 +57,8 @@ async def upgrade_schema(cfg: ContextConfig, db: DBManager, requested: MigVersio
     latest_db_version = latest_db_entry.version if latest_db_entry else MigVersion(0, 0)
     try:
         schema_entries = GlobLoader(cfg).load_migrations(cfg.schema_path)
-    except NotADirectoryError as err:
-        return fail(err, Errors.ERR_INVALID_SCHEMA_DIRECTORY)
-    except (InvalidSchemaPatternError, InvalidSchemaFileError) as err:
-        return fail(err, Errors.ERR_INVALID_SCHEMA_FILE)
+    except tuple(SCHEMA_ERRORS) as err:
+        return fail(err, SCHEMA_ERRORS[type(err)])
     if not schema_entries:
         log.info("No migration scripts found, nothing to do")
         return 0
